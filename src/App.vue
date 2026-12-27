@@ -47,19 +47,7 @@ onUnmounted(() => {
     <header v-if="!isReaderRoute" class="top-nav">
       <div class="top-nav-inner">
         <RouterLink to="/" class="brand">
-          <svg
-            width="25"
-            height="25"
-            viewBox="0 0 24 24"
-            aria-hidden="true"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.65"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            <path d="M12 6.25Q8 3 2 4.5v14q6-1.5 10 1.75 4-3.25 10-1.75v-14Q16 3 12 6.25v14" />
-          </svg>
+          <img class="brand-icon" src="/icon-192.png" alt="" width="24" height="24" />
           <span class="brand-name">MangaRoom</span>
         </RouterLink>
         <nav class="nav-links" :aria-label="t('primary')">
@@ -168,6 +156,14 @@ onUnmounted(() => {
   font-size: 1.14rem;
   letter-spacing: -0.04em;
 }
+.brand-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: block;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 0.5px rgba(128, 128, 128, 0.28);
+}
 .nav-links {
   gap: 1.5rem;
   margin-right: 1rem;
@@ -240,9 +236,6 @@ onUnmounted(() => {
   .brand {
     font-size: 1rem;
     gap: 0.35rem;
-  }
-  .brand svg {
-    width: 22px;
   }
   .nav-links {
     font-size: 0.82rem;

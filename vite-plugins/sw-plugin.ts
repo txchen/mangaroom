@@ -200,6 +200,9 @@ export function serviceWorkerPlugin(): Plugin {
         "/icon-192.png",
         "/icon-512.png",
         "/apple-touch-icon.png",
+        "/favicon.ico",
+        "/favicon-32.png",
+        "/favicon-16.png",
       ]);
 
       const hash = crypto.createHash("sha256");
