@@ -3,6 +3,27 @@
   "version": "0.1.1",
   "private": false,
   "description": "Self-hosted manga library and offline reader for Cloudflare Workers",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/txchen/mangaroom.git"
+  },
+  "homepage": "https://github.com/txchen/mangaroom#readme",
+  "bugs": {
+    "url": "https://github.com/txchen/mangaroom/issues"
+  },
+  "keywords": [
+    "manga",
+    "comic",
+    "reader",
+    "pwa",
+    "cloudflare-workers",
+    "cfbox",
+    "self-hosted",
+    "d1",
+    "offline",
+    "epub",
+    "cbz"
+  ],
   "license": "LicenseRef-MITNC-1.0",
   "author": "Tianxiang Chen",
   "bin": {
