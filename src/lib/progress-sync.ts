@@ -1,11 +1,6 @@
 import type { ProgressUpdateInput, ReadingProgress } from "../../shared/types.ts";
-import { AuthExpiredError, putVolumeProgress } from "./api.ts";
-import {
-  clearPendingProgress,
-  listPendingProgress,
-  queuePendingProgress,
-  saveLocalProgress,
-} from "./storage.ts";
+import { putVolumeProgress } from "./api.ts";
+import { listPendingProgress, saveLocalProgress } from "./storage.ts";
 
 export interface SyncResult {
   synced: boolean;
@@ -17,39 +12,26 @@ export async function saveProgressWithSync(
   userEmail: string,
   input: ProgressUpdateInput,
 ): Promise<SyncResult> {
-  const optimistic: ReadingProgress = {
-    userEmail,
-    volumeId,
-    pageIndex: input.pageIndex,
-    totalPages: input.totalPages,
-    readingMode: input.readingMode,
-    spreadOffset: input.spreadOffset,
-    cropMargins: input.cropMargins,
-    version: input.version,
-    updatedAt: input.updatedAt ?? new Date().toISOString(),
-  };
+  const optimistic = await saveLocalProgress(
+    {
+      ...input,
+      userEmail,
+      volumeId,
+      updatedAt: input.updatedAt ?? new Date().toISOString(),
+    },
+    input,
+  );
 
-  await saveLocalProgress(optimistic);
-
-  if (typeof navigator !== "undefined" && !navigator.onLine) {
-    await queuePendingProgress(volumeId, input);
-    return { synced: false, progress: optimistic };
-  }
-
-  try {
-    const res = await putVolumeProgress(volumeId, input);
-    await clearPendingProgress(volumeId);
-    const authoritative = res.progress ?? optimistic;
-    await saveLocalProgress(authoritative);
-    return { synced: true, progress: authoritative };
-  } catch (err) {
-    if (err instanceof AuthExpiredError) {
-      await queuePendingProgress(volumeId, input);
-      return { synced: false, progress: optimistic };
+  if (typeof navigator === "undefined" || navigator.onLine) {
+    try {
+      const res = await putVolumeProgress(volumeId, { ...input, version: optimistic.version });
+      const progress = await saveLocalProgress(res.progress ?? optimistic);
+      return { synced: true, progress };
+    } catch {
+      // Already queued with the local update.
     }
-    await queuePendingProgress(volumeId, input);
-    return { synced: false, progress: optimistic };
   }
+  return { synced: false, progress: optimistic };
 }
 
 export async function flushPendingProgressQueue(): Promise<number> {
@@ -63,7 +45,6 @@ export async function flushPendingProgressQueue(): Promise<number> {
   for (const item of pending) {
     try {
       const res = await putVolumeProgress(item.volumeId, item.payload);
-      await clearPendingProgress(item.volumeId);
       if (res.progress) {
         await saveLocalProgress(res.progress);
       }

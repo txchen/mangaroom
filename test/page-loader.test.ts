@@ -163,6 +163,51 @@ describe("SeriesPageLoader", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it("revokes the oldest 8K URL without predecoding a second copy", async () => {
+    const data = manifest();
+    data.pages = Array.from({ length: 9 }, (_, index) => ({
+      ...data.pages[0],
+      index,
+      width: 2808,
+      height: 4320,
+    }));
+    const evict = vi.fn();
+    const revoke = vi.spyOn(URL, "revokeObjectURL");
+    const decode = vi.fn();
+    vi.stubGlobal(
+      "Image",
+      class {
+        decode = decode;
+      },
+    );
+    vi.mocked(readCachedPackBlob).mockResolvedValue(new Blob(["abcdefghi"]));
+    loader = new SeriesPageLoader(data, false, evict);
+    for (const page of data.pages) await loader.loadPage(page.index);
+    expect(decode).not.toHaveBeenCalled();
+    expect(evict.mock.calls).toEqual([[0]]);
+    expect(revoke).toHaveBeenCalledWith("blob:test-1");
+  });
+
+  it("aborts an obsolete next-pack stream and permits a fresh request", async () => {
+    const data = manifest();
+    data.packs = ["a", "b", "c"].map((file) => ({ file, bytes: 3 }));
+    data.pages = data.packs.map(({ file }, index) => ({ ...data.pages[0], index, pack: file }));
+    loader = new SeriesPageLoader(data);
+    fetchMock
+      .mockImplementationOnce(
+        (_url, init) =>
+          new Promise((_, reject) => {
+            init!.signal!.onabort = () => reject(new Error("cancelled"));
+          }),
+      )
+      .mockResolvedValueOnce(new Response("abc"));
+    loader.prefetchAround([0]);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    loader.setWindow([2], true);
+    expect(fetchMock.mock.calls[0][1]!.signal!.aborted).toBe(true);
+    await expect(loader.loadPage(1)).resolves.toMatchObject({ index: 1 });
+  });
+
   it("never persists a truncated stream and retries on the next request", async () => {
     fetchMock
       .mockResolvedValueOnce(new Response("abc"))

@@ -1,6 +1,6 @@
 {
   "name": "mangaroom",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": false,
   "description": "Self-hosted manga library and offline reader for Cloudflare Workers",
   "license": "LicenseRef-MITNC-1.0",

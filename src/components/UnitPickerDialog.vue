@@ -28,7 +28,10 @@ async function open() {
   if (!openModalDialog(dialogEl.value)) return;
   await nextTick();
   const active = listEl.value?.querySelector<HTMLElement>('[aria-current="true"]');
-  active?.scrollIntoView({ block: "center", behavior: "instant" });
+  active?.scrollIntoView({
+    block: "center",
+    behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
+  });
 }
 
 async function close() {

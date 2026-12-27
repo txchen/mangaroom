@@ -29,7 +29,12 @@ import { hydrateBookProgress, loadDevicePrefs, saveDevicePrefs } from "../lib/de
 import { attachStageGestures, type TransformState } from "../lib/gestures.ts";
 import { SeriesPageLoader } from "../lib/page-loader.ts";
 import { saveProgressWithSync } from "../lib/progress-sync.ts";
-import { getLocalProgress, getOfflineSeriesManifest, getOfflineUnit } from "../lib/storage.ts";
+import {
+  getLocalProgress,
+  getOfflineSeriesManifest,
+  getOfflineUnit,
+  saveLocalProgress,
+} from "../lib/storage.ts";
 
 const { t } = useI18n();
 
@@ -105,6 +110,7 @@ const wakeLockSupported = Boolean(navigator.wakeLock?.request);
 const visible = ref(!document.hidden);
 function updateVisibility() {
   visible.value = !document.hidden;
+  if (document.hidden) flushProgress();
 }
 
 watch(
@@ -121,7 +127,8 @@ watch(
 );
 
 const stageEl = ref<HTMLElement | null>(null);
-const scrubberEl = ref<HTMLInputElement | null>(null);
+const preview = ref<number | null>(null);
+const scrubberPage = computed(() => preview.value ?? currentPageIndex.value);
 const settings = ref<InstanceType<typeof ReaderSettingsDialog> | null>(null);
 const picker = ref<InstanceType<typeof UnitPickerDialog> | null>(null);
 const vertical = ref<InstanceType<typeof VerticalReader> | null>(null);
@@ -139,11 +146,13 @@ const pageErrors = ref<Record<number, string>>({});
 let loader: SeriesPageLoader | null = null;
 let resizeObserver: ResizeObserver | null = null;
 let gestureHandle: ReturnType<typeof attachStageGestures> | null = null;
-let saveTimer: number | null = null;
+let saveTimer: number | undefined;
+let pendingSave: (() => void) | undefined;
+let pageRequest = 0;
 let snapTimer: number | null = null;
 let toastTimer: number | null = null;
 let generation = 0;
-let pendingTransition: { direction: "next" | "prev"; targetSlug: string } | null = null;
+let pendingTransition: { position: "start" | "end"; targetSlug: string } | null = null;
 
 const currentUnitIndex = computed(() => {
   if (!manifest.value) return -1;
@@ -210,9 +219,11 @@ const visualPageIndices = computed(() =>
 );
 
 const slotLabel = computed(() =>
-  formatSlotLabel(currentSlot.value, unitPageCount.value)
-    .replace("R", t("rightMark"))
-    .replace("L", t("leftMark")),
+  preview.value !== null
+    ? `${preview.value + 1} / ${unitPageCount.value}`
+    : formatSlotLabel(currentSlot.value, unitPageCount.value)
+        .replace("R", t("rightMark"))
+        .replace("L", t("leftMark")),
 );
 
 const compactTitle = computed(() => {
@@ -322,59 +333,38 @@ async function selectPreset(preset: TapZonePreset) {
   }, 1100);
 }
 
-function syncScrubberCssVars() {
-  const input = scrubberEl.value;
-  if (!input || !currentUnit.value) return;
-  input.style.setProperty("--attr-min", "0");
-  input.style.setProperty("--attr-max", String(Math.max(1, currentUnit.value.pageCount - 1)));
-  input.style.setProperty("--control-value", String(currentPageIndex.value));
-}
-
 function dismissOverlays() {
   hudVisible.value = false;
   jumpOpen.value = false;
 }
 
-function saveUnitProgressNow(
-  targetVolumeId: string,
-  pageIndex: number,
-  totalPages: number,
-  nextVersion: number,
-) {
-  void saveProgressWithSync(targetVolumeId, userEmail.value, {
-    pageIndex,
+function flushProgress() {
+  window.clearTimeout(saveTimer);
+  pendingSave?.();
+  pendingSave = undefined;
+}
+
+function scheduleProgressSave() {
+  if (!currentUnit.value || loading.value) return;
+  const target = volumeId.value;
+  const user = userEmail.value;
+  const totalPages = currentUnit.value.pageCount;
+  // A final pair counts as read even when there is no following unit.
+  const pairEnd = currentSlot.value?.pages[1];
+  const input = {
+    pageIndex: pairEnd === totalPages - 1 ? pairEnd : currentPageIndex.value,
     totalPages,
     readingMode: toSyncReadingMode(readingMode.value),
     spreadOffset: spreadOffset.value,
     cropMargins: cropMargins.value,
-    version: nextVersion,
-  });
-}
-
-function scheduleProgressSave(immediate = false) {
-  if (!currentUnit.value) return;
-  if (saveTimer !== null) {
-    window.clearTimeout(saveTimer);
-    saveTimer = null;
-  }
-
-  const targetId = volumeId.value;
-  const totalPages = currentUnit.value.pageCount;
-  // A final pair counts as read even when there is no following unit.
-  const pairEnd = currentSlot.value?.pages[1];
-  const pageIdx = pairEnd === totalPages - 1 ? pairEnd : currentPageIndex.value;
-
-  const perform = () => {
-    saveTimer = null;
-    progressVersion.value += 1;
-    saveUnitProgressNow(targetId, pageIdx, totalPages, progressVersion.value);
+    version: progressVersion.value + 1,
   };
-
-  if (immediate) {
-    perform();
-  } else {
-    saveTimer = window.setTimeout(perform, 180);
-  }
+  pendingSave = () => {
+    progressVersion.value = input.version;
+    void saveProgressWithSync(target, user, input);
+  };
+  window.clearTimeout(saveTimer);
+  saveTimer = window.setTimeout(flushProgress, 180);
 }
 
 watch(prefs, saveDevicePrefs);
@@ -400,13 +390,13 @@ function goToPage(pageIdx: number, autoHideHud = false) {
   if (autoHideHud) dismissOverlays();
 }
 
-function switchUnit(slug: string, direction: "prev" | "next" = "next") {
+function switchUnit(slug: string, position: "start" | "end" | "resume" = "start") {
   if (!currentUnit.value || loading.value) return;
   dismissOverlays();
   card.value = null;
   gestureHandle?.resetZoom();
-  scheduleProgressSave(true);
-  pendingTransition = { direction, targetSlug: slug };
+  flushProgress();
+  pendingTransition = position === "resume" ? null : { position, targetSlug: slug };
   void router.replace(`/read/${props.series}/${slug}`);
 }
 
@@ -445,7 +435,7 @@ function turn(direction: "next" | "prev") {
     scheduleProgressSave();
     return;
   }
-  switchUnit(target.slug, direction);
+  switchUnit(target.slug, forward ? "start" : "end");
 }
 
 function toggleReadingMode() {
@@ -461,13 +451,8 @@ function setSpreadOffset(enabled: boolean) {
 
 function toggleHud() {
   hideUnitToast();
-  const next = !hudVisible.value;
-  hudVisible.value = next;
-  if (!next) {
-    jumpOpen.value = false;
-  } else {
-    void nextTick(() => syncScrubberCssVars());
-  }
+  hudVisible.value = !hudVisible.value;
+  if (!hudVisible.value) jumpOpen.value = false;
 }
 
 async function toggleJumpPopover() {
@@ -493,12 +478,9 @@ async function toggleFullscreen() {
   }
 }
 
-function handleScrubberInput(e: Event) {
-  const target = e.target as HTMLInputElement;
-  const val = Number(target.value);
-  if (Number.isInteger(val)) {
-    goToPage(val, false);
-  }
+function commitScrub() {
+  if (preview.value !== null) goToPage(preview.value);
+  preview.value = null;
 }
 
 function handleJumpSubmit() {
@@ -518,25 +500,30 @@ function toSeriesPageIndex(localIndex: number): number {
 async function loadPages(localIndices: number[]) {
   const source = loader;
   if (!source || loading.value || !currentUnit.value) return;
+  const request = ++pageRequest;
   const indices = localIndices.map(toSeriesPageIndex);
+  source.setWindow(indices, !isVertical.value);
   const current = toSeriesPageIndex(currentPageIndex.value);
   if (isVertical.value) indices.sort((a, b) => Math.abs(a - current) - Math.abs(b - current));
   await Promise.all(
     indices.map(async (idx) => {
       try {
         const loaded = await source.loadPage(idx, isVertical.value && idx !== current);
-        if (source !== loader) return;
+        if (request !== pageRequest) return;
         pageUrls.value[idx] = loaded.url;
         delete pageErrors.value[idx];
       } catch {
-        if (source === loader) pageErrors.value[idx] = "pageError";
+        if (request === pageRequest) pageErrors.value[idx] = "pageError";
       }
     }),
   );
-  if (!isVertical.value && source === loader) source.prefetchAround(indices);
+  if (request === pageRequest && !isVertical.value) source.prefetchAround(indices);
 }
 
 async function initializeUnit() {
+  flushProgress();
+  preview.value = null;
+  pageRequest++;
   const id = ++generation;
   loading.value = true;
   card.value = null;
@@ -596,8 +583,6 @@ async function initializeUnit() {
       return;
     }
 
-    // Load existing progress version so seamless transitions still emit monotonic versions.
-    const localProgress = await getLocalProgress(volumeId.value);
     let remoteProgress = null;
     if (typeof navigator === "undefined" || navigator.onLine) {
       try {
@@ -608,35 +593,26 @@ async function initializeUnit() {
     }
 
     if (id !== generation) return;
+    const localProgress = await getLocalProgress(volumeId.value);
+    if (id !== generation) return;
     const best =
-      localProgress && (!remoteProgress || localProgress.version >= remoteProgress.version)
-        ? localProgress
-        : remoteProgress;
+      remoteProgress && (!localProgress || remoteProgress.version > localProgress.version)
+        ? await saveLocalProgress(remoteProgress)
+        : localProgress;
+    if (id !== generation) return;
 
     const hydrated = hydrateBookProgress(best, unit.pageCount);
     progressVersion.value = hydrated.version;
     userEmail.value = hydrated.userEmail;
     spreadOffset.value = hydrated.spreadOffset;
-
-    if (transition?.direction === "next") {
-      currentPageIndex.value = 0;
-      currentSplitHalf.value = null;
-      scheduleProgressSave();
-    } else if (transition?.direction === "prev") {
-      const lastSlot = slots.value.at(-1);
-      currentPageIndex.value = lastSlot ? lastSlot.pages[0] : Math.max(0, unit.pageCount - 1);
-      currentSplitHalf.value = lastSlot?.splitHalf ?? null;
-      scheduleProgressSave();
-    } else {
-      currentPageIndex.value = hydrated.pageIndex;
-      currentSplitHalf.value = null;
-    }
-
-    jumpInput.value = String(currentPageIndex.value + 1);
     loading.value = false;
 
+    const last = transition?.position === "end" ? slots.value.at(-1) : null;
+    currentPageIndex.value = transition ? (last?.pages[0] ?? 0) : hydrated.pageIndex;
+    currentSplitHalf.value = last?.splitHalf ?? null;
+    if (transition) scheduleProgressSave();
+
     await nextTick();
-    syncScrubberCssVars();
     if (transition && id === generation) {
       showUnitToast(unit.title);
     }
@@ -729,15 +705,11 @@ watch([visualPageIndices, loading, isVertical], () => {
   if (!isVertical.value && !loading.value) void loadPages(visualPageIndices.value);
 });
 
-watch([currentPageIndex, currentUnit], () => {
-  jumpInput.value = String(currentPageIndex.value + 1);
-  syncScrubberCssVars();
-});
-
 watch(background, setReaderColor, { immediate: true });
 
 onMounted(() => {
   document.addEventListener("visibilitychange", updateVisibility);
+  window.addEventListener("pagehide", flushProgress);
   void initializeUnit();
   window.addEventListener("keydown", handleKeyDown);
   document.addEventListener("fullscreenchange", handleFullscreenChange);
@@ -788,9 +760,9 @@ onUnmounted(() => {
   window.clearTimeout(guideTimer);
   setReaderColor(null);
 
-  if (saveTimer !== null) {
-    scheduleProgressSave(true);
-  }
+  pageRequest++;
+  window.removeEventListener("pagehide", flushProgress);
+  flushProgress();
   if (snapTimer !== null) {
     window.clearTimeout(snapTimer);
   }
@@ -962,6 +934,7 @@ onUnmounted(() => {
       :class="{
         'fit-scroll': !isVertical && !card && fitMode !== 'contain',
         'is-vertical': isVertical,
+        'is-zoomed': transform.scale > 1.02,
       }"
       data-testid="reader-stage"
     >
@@ -1021,10 +994,7 @@ onUnmounted(() => {
       <div
         v-else-if="manifest && currentUnit && currentSlot"
         class="spread-canvas"
-        :class="{
-          'is-animating': isSnapAnimating,
-          'is-double-slot': visualPageIndices.length === 2,
-        }"
+        :class="{ 'is-animating': isSnapAnimating }"
         :style="transformStyle"
         :data-slot-wide="currentSlot.isWide ? 'true' : 'false'"
         :data-slot-pages="currentSlot.pages.join(',')"
@@ -1143,16 +1113,22 @@ onUnmounted(() => {
           <label for="page-scrubber" class="sr-only">{{ t("scrubber") }}</label>
           <input
             id="page-scrubber"
-            ref="scrubberEl"
             type="range"
             :dir="readingDirection"
             class="mr-slider"
             :min="0"
             :max="Math.max(0, currentUnit.pageCount - 1)"
-            :value="currentPageIndex"
+            :value="scrubberPage"
+            :style="{
+              '--attr-max': Math.max(1, unitPageCount - 1),
+              '--control-value': scrubberPage,
+            }"
             :aria-valuetext="t('page', { page: slotLabel })"
             data-testid="page-scrubber"
-            @input="handleScrubberInput"
+            @input="preview = ($event.target as HTMLInputElement).valueAsNumber"
+            @change="commitScrub"
+            @pointerup="commitScrub"
+            @pointercancel="preview = null"
           />
         </div>
 
@@ -1220,7 +1196,7 @@ onUnmounted(() => {
       :units="manifest.units"
       :unit-kind="manifest.unitKind"
       :active-slug="vol"
-      @select="switchUnit"
+      @select="switchUnit($event, 'resume')"
       @close="dialogOpen = false"
     />
     <TapZoneOverlay :visible="guideVisible" :direction="readingDirection" :preset="tapZonePreset" />
@@ -1290,6 +1266,11 @@ onUnmounted(() => {
 .reader-stage.fit-scroll {
   overflow: auto;
   align-items: flex-start;
+  justify-content: safe center;
+}
+
+.reader-stage.fit-scroll:not(.is-zoomed) {
+  touch-action: pan-x pan-y;
 }
 
 .spread-canvas {
@@ -1299,10 +1280,6 @@ onUnmounted(() => {
   gap: 0;
   transform-origin: center center;
   will-change: transform;
-}
-
-.spread-canvas.is-double-slot {
-  gap: 2px;
 }
 
 .spread-canvas.is-animating {

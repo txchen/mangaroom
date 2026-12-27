@@ -3,6 +3,7 @@ import type {
   ProgressUpdateInput,
   ReadingProgress,
   SeriesManifest,
+  SeriesSummary,
   SeriesUnitEntry,
   UnitKind,
 } from "../../shared/types.ts";
@@ -29,6 +30,7 @@ export interface OfflineUnitRecord {
   packFiles: string[];
   estimatedBytes: number;
   coverRelPath?: string;
+  seriesCoverRelPath?: string;
   downloadedAt: string;
   backend: StorageBackend;
 }
@@ -396,7 +398,8 @@ export async function downloadUnitsOffline(
 ): Promise<OfflineUnitRecord[]> {
   const backend = await detectStorageBackend();
   const baseUrl = `/c/${seriesSlug}`;
-  const manifest = await fetchSeriesManifest(`${baseUrl}/manifest.json`);
+  const offline = navigator.onLine ? null : await getOfflineSeriesManifest(seriesSlug);
+  const manifest = offline ?? (await fetchSeriesManifest(`${baseUrl}/manifest.json`));
 
   const selectedUnits =
     unitSlugs === "all" ? manifest.units : manifest.units.filter((u) => unitSlugs.includes(u.slug));
@@ -405,15 +408,12 @@ export async function downloadUnitsOffline(
     throw new Error("No matching units found to download");
   }
 
-  // Gather unique covers and packs needed across selected units.
-  const coverPaths = new Set<string>([manifest.cover]);
-  const neededPacks = new Set<string>();
-  for (const unit of selectedUnits) {
+  const coverPaths = new Set([manifest.cover]);
+  const units = selectedUnits.map((unit) => {
     if (unit.cover) coverPaths.add(unit.cover);
-    for (const packFile of getUniquePacksForUnit(manifest, unit)) {
-      neededPacks.add(packFile);
-    }
-  }
+    return { unit, packFiles: getUniquePacksForUnit(manifest, unit) };
+  });
+  const neededPacks = new Set(units.flatMap(({ packFiles }) => packFiles));
 
   const totalSteps = 1 + coverPaths.size + neededPacks.size;
   let completed = 0;
@@ -422,7 +422,6 @@ export async function downloadUnitsOffline(
     onProgress?.(Math.min(1, completed / totalSteps));
   };
 
-  // 1. Store SeriesManifest in IDB + OPFS/Cache.
   const manifestRec: OfflineManifestRecord = {
     seriesSlug,
     manifest,
@@ -439,8 +438,8 @@ export async function downloadUnitsOffline(
   );
   tick();
 
-  // 2. Fetch and cache series/unit covers if not already stored.
-  for (const relCover of coverPaths) {
+  async function saveCover(relCover: string) {
+    if (!coverPaths.delete(relCover)) return;
     const existing = await readAssetBlob(backend, seriesSlug, relCover);
     if (!existing) {
       const coverBlob = await fetchWholeAssetBlob(`${baseUrl}/${relCover}`);
@@ -449,25 +448,24 @@ export async function downloadUnitsOffline(
     tick();
   }
 
+  await saveCover(manifest.cover);
   const downloading = new Set(Array.from(neededPacks, (file) => packKeyFor(seriesSlug, file)));
   activeDownloads.add(downloading);
   try {
-    // 3. Fetch only missing unique packs. Never mark a truncated pack as saved.
     const sizes = new Map(manifest.packs.map((p) => [p.file, p.bytes]));
-    for (const packFile of neededPacks) {
-      const expected = sizes.get(packFile);
-      if (!(await hasCachedPack(seriesSlug, packFile, expected))) {
-        const packBlob = await fetchWholeAssetBlob(`${baseUrl}/${packFile}`);
-        if (packBlob.size !== expected) throw new Error(`Incomplete pack: ${packFile}`);
-        await storeCachedPackBlob(seriesSlug, packFile, packBlob, true);
-      }
-      tick();
-    }
-
-    // 4. Record offline_units metadata.
-    const now = new Date().toISOString();
     const saved: OfflineUnitRecord[] = [];
-    for (const unit of selectedUnits) {
+    for (const { unit, packFiles } of units) {
+      if (unit.cover) await saveCover(unit.cover);
+      for (const file of packFiles) {
+        if (!neededPacks.delete(file)) continue;
+        const expected = sizes.get(file);
+        if (!(await hasCachedPack(seriesSlug, file, expected))) {
+          const blob = await fetchWholeAssetBlob(`${baseUrl}/${file}`);
+          if (blob.size !== expected) throw new Error(`Incomplete pack: ${file}`);
+          await storeCachedPackBlob(seriesSlug, file, blob, true);
+        }
+        tick();
+      }
       const unitPages = manifest.pages.slice(unit.startPage, unit.startPage + unit.pageCount);
       const estimatedBytes = unitPages.reduce((sum, p) => sum + p.length, 0);
       const rec: OfflineUnitRecord = {
@@ -480,10 +478,11 @@ export async function downloadUnitsOffline(
         sortOrder: unit.sortOrder,
         startPage: unit.startPage,
         pageCount: unit.pageCount,
-        packFiles: getUniquePacksForUnit(manifest, unit),
+        packFiles,
         estimatedBytes,
         coverRelPath: unit.cover ?? manifest.cover,
-        downloadedAt: now,
+        seriesCoverRelPath: manifest.cover,
+        downloadedAt: new Date().toISOString(),
         backend,
       };
       await idbPut("offline_units", rec);
@@ -542,14 +541,15 @@ export async function removeUnitOffline(unitId: string): Promise<void> {
   }
 
   // Delete per-unit cover if it isn't the shared series cover.
-  if (target.coverRelPath && target.coverRelPath !== "cover.webp") {
+  const seriesCover = target.seriesCoverRelPath ?? "cover.webp";
+  if (target.coverRelPath && target.coverRelPath !== seriesCover) {
     await deleteAssetBlob(target.backend, target.seriesSlug, target.coverRelPath);
   }
 
   // If zero offline units remain for this series, remove its manifest and series cover.
   if (remainingSeriesUnits.length === 0) {
     await deleteAssetBlob(target.backend, target.seriesSlug, "manifest.json");
-    await deleteAssetBlob(target.backend, target.seriesSlug, "cover.webp");
+    await deleteAssetBlob(target.backend, target.seriesSlug, seriesCover);
     await idbDelete("offline_manifests", target.seriesSlug);
   }
 }
@@ -604,18 +604,54 @@ export async function listCachedPacks(): Promise<CachedPackRecord[]> {
   return idbGetAll<CachedPackRecord>("cached_packs");
 }
 
-export async function readOfflineAssetBlob(
-  seriesSlug: string,
-  relPath: string,
-): Promise<Blob | null> {
-  const manifestRec = await idbGet<OfflineManifestRecord>("offline_manifests", seriesSlug);
-  const backend = manifestRec?.backend ?? (await detectStorageBackend());
-  return readAssetBlob(backend, seriesSlug, relPath);
+export async function readOfflineCovers(units: OfflineUnitRecord[]) {
+  const urls: Record<string, string> = {};
+  const seen = new Set<string>();
+  for (const { seriesSlug, unitId, backend, coverRelPath, seriesCoverRelPath } of units) {
+    const cover = seriesCoverRelPath ?? "cover.webp";
+    if (!seen.has(seriesSlug)) {
+      seen.add(seriesSlug);
+      const blob = await readAssetBlob(backend, seriesSlug, cover);
+      if (blob?.size) urls[seriesSlug] = URL.createObjectURL(blob);
+    }
+    if (coverRelPath && coverRelPath !== cover) {
+      const blob = await readAssetBlob(backend, seriesSlug, coverRelPath);
+      if (blob?.size) {
+        urls[unitId] = URL.createObjectURL(blob);
+        urls[seriesSlug] ??= urls[unitId];
+      }
+    }
+  }
+  return urls;
 }
 
-export async function saveLocalProgress(progress: ReadingProgress): Promise<void> {
-  const rec: LocalProgressRecord = { volumeId: progress.volumeId, progress };
-  await idbPut("local_progress", rec);
+export function saveCachedSeries(data: SeriesSummary) {
+  return idbPut("cached_library", { id: `series:${data.slug}`, data });
+}
+
+export async function getCachedSeries(slug: string) {
+  const rec = await idbGet<{ data: SeriesSummary }>("cached_library", `series:${slug}`);
+  return rec?.data ?? (await getCachedLibrary())?.series.find((s) => s.slug === slug);
+}
+
+// Keep the optimistic page and its retry together. Late replies must update neither.
+export async function saveLocalProgress(progress: ReadingProgress, input?: ProgressUpdateInput) {
+  const db = await openDb();
+  const tx = db.transaction(["local_progress", "pending_progress"], "readwrite");
+  const local = tx.objectStore("local_progress");
+  const pending = tx.objectStore("pending_progress");
+  const { volumeId } = progress;
+  const current = (await idbReq<LocalProgressRecord | undefined>(local.get(volumeId)))?.progress;
+  if (input) {
+    const version = Math.max(progress.version, (current?.version ?? 0) + 1);
+    progress = { ...progress, version };
+    pending.put({ volumeId, payload: { ...input, version }, queuedAt: progress.updatedAt });
+  } else {
+    if (current && current.version > progress.version) return current;
+    pending.delete(volumeId);
+  }
+  await idbReq(local.put({ volumeId, progress }));
+  return progress;
 }
 
 export async function getLocalProgress(volumeId: string): Promise<ReadingProgress | null> {
@@ -626,22 +662,6 @@ export async function getLocalProgress(volumeId: string): Promise<ReadingProgres
 export async function listLocalProgress(): Promise<ReadingProgress[]> {
   const rows = await idbGetAll<LocalProgressRecord>("local_progress");
   return rows.map((r) => r.progress);
-}
-
-export async function queuePendingProgress(
-  volumeId: string,
-  payload: ProgressUpdateInput,
-): Promise<void> {
-  const rec: PendingProgressRecord = {
-    volumeId,
-    payload,
-    queuedAt: new Date().toISOString(),
-  };
-  await idbPut("pending_progress", rec);
-}
-
-export async function clearPendingProgress(volumeId: string): Promise<void> {
-  await idbDelete("pending_progress", volumeId);
 }
 
 export async function listPendingProgress(): Promise<PendingProgressRecord[]> {

@@ -78,6 +78,7 @@ export async function putVolumeProgress(
 ): Promise<{ applied: boolean; stale: boolean; progress: ReadingProgress | null }> {
   const res = await apiFetch(`/api/volumes/${encodeURIComponent(volumeId)}/progress`, {
     method: "PUT",
+    keepalive: true,
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });

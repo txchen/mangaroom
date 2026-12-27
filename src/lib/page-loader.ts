@@ -20,15 +20,22 @@ interface PageSlice {
 
 interface PendingPage {
   page: PageEntry;
+  prefetch: boolean;
   resolve: (value: PageSlice) => void;
   reject: (error: unknown) => void;
 }
 
 interface PackStream {
+  abort: AbortController;
+  started?: boolean;
   pending: Set<PendingPage>;
   buffer?: Uint8Array<ArrayBuffer>;
   received: number;
   range?: Promise<void>;
+}
+
+function highRes(page: PageEntry) {
+  return page.width * page.height >= 4_000_000;
 }
 
 function slicePage(pack: Blob, page: PageEntry): Blob {
@@ -41,7 +48,7 @@ export class SeriesPageLoader {
   private readonly onEvict?: (seriesPageIndex: number) => void;
   private readonly packRamCache = new Map<string, Blob>();
   private readonly packInflight = new Map<string, PackStream>();
-  private readonly abort = new AbortController();
+  private active = new Set<number>();
   private readonly urlCache = new Map<number, LoadedPage>();
   private readonly pageInflight = new Map<number, Promise<LoadedPage>>();
   private readonly packLastPageIndex = new Map<string, number>();
@@ -95,17 +102,43 @@ export class SeriesPageLoader {
     if (pending) return pending;
 
     const task = this.fetchAndDecodePage(seriesPageIndex, prefetch).finally(() => {
-      this.pageInflight.delete(seriesPageIndex);
+      if (this.pageInflight.get(seriesPageIndex) === task)
+        this.pageInflight.delete(seriesPageIndex);
     });
     this.pageInflight.set(seriesPageIndex, task);
     return task;
   }
 
-  /**
-   * Pre-decodes the next 3-4 pages in the active pack (and 1 prior page),
-   * and silently prefetches the next immutable `pack-<hash>.bin` once within
-   * 6 pages of the end of the current pack (even across unit boundaries).
-   */
+  private nextPack(index: number) {
+    const file = this.manifest.pages[index]?.pack;
+    const last = this.packLastPageIndex.get(file);
+    const pos = this.packOrderIndex.get(file);
+    if (last !== undefined && pos !== undefined && last - index <= PACK_PREFETCH_LOOKAHEAD) {
+      return this.manifest.packs[pos + 1]?.file;
+    }
+  }
+
+  setWindow(indices: number[], paged = false) {
+    this.active = new Set(indices);
+    const keep = new Set(indices.map((i) => this.manifest.pages[i].pack));
+    const next = paged && !this.offlineBacked && this.nextPack(Math.max(...indices));
+    if (next && keep.size === 1) keep.add(next);
+    for (const [file, stream] of this.packInflight) {
+      const obsolete = !keep.has(file);
+      if (obsolete) {
+        this.packInflight.delete(file);
+        stream.abort.abort();
+      }
+      for (const request of stream.pending) {
+        if (!obsolete && this.active.has(request.page.index)) continue;
+        stream.pending.delete(request);
+        this.pageInflight.delete(request.page.index);
+        request.reject(new DOMException("Page left window", "AbortError"));
+      }
+    }
+    this.pumpPacks();
+  }
+
   prefetchAround(activeSeriesIndices: number[]): void {
     if (this.disposed || activeSeriesIndices.length === 0) return;
     const minIdx = Math.min(...activeSeriesIndices);
@@ -116,7 +149,7 @@ export class SeriesPageLoader {
     const activePack = activePage.pack;
 
     const pageTargets: number[] = [];
-    for (let offset = 1; offset <= 4; offset++) {
+    for (let offset = 1; offset <= (highRes(activePage) ? 1 : 4); offset++) {
       const candidate = maxIdx + offset;
       const entry = this.manifest.pages[candidate];
       if (!entry) break;
@@ -124,7 +157,7 @@ export class SeriesPageLoader {
         pageTargets.push(candidate);
       }
     }
-    if (minIdx - 1 >= 0) {
+    if (!highRes(activePage) && minIdx > 0) {
       const prevEntry = this.manifest.pages[minIdx - 1];
       if (prevEntry && (prevEntry.pack === activePack || this.packRamCache.has(prevEntry.pack))) {
         pageTargets.push(minIdx - 1);
@@ -137,23 +170,14 @@ export class SeriesPageLoader {
       }
     }
 
-    // Trigger silent next-pack prefetch within 6 pages of current pack's end.
-    const lastIdxInPack = this.packLastPageIndex.get(activePack);
-    const currentPackPos = this.packOrderIndex.get(activePack);
+    const next = this.nextPack(maxIdx);
     if (
-      lastIdxInPack !== undefined &&
-      currentPackPos !== undefined &&
-      lastIdxInPack - maxIdx <= PACK_PREFETCH_LOOKAHEAD
+      next &&
+      !this.offlineBacked &&
+      !this.packRamCache.has(next) &&
+      !this.packInflight.has(next)
     ) {
-      const nextPack = this.manifest.packs[currentPackPos + 1];
-      if (
-        nextPack &&
-        !this.offlineBacked &&
-        !this.packRamCache.has(nextPack.file) &&
-        !this.packInflight.has(nextPack.file)
-      ) {
-        this.startPack(nextPack.file);
-      }
+      this.startPack(next);
     }
   }
 
@@ -165,10 +189,10 @@ export class SeriesPageLoader {
     }
 
     return new Promise((resolve, reject) => {
-      const request = { page, resolve, reject };
+      const request = { page, prefetch, resolve, reject };
       const stream = this.packInflight.get(page.pack);
       if (!stream) {
-        this.startPack(page.pack, request, prefetch);
+        this.startPack(page.pack, request);
       } else {
         stream.pending.add(request);
         this.resolveAvailable(stream);
@@ -180,13 +204,26 @@ export class SeriesPageLoader {
     });
   }
 
-  private startPack(file: string, first?: PendingPage, prefetch = false): void {
-    const stream: PackStream = { pending: new Set(first ? [first] : []), received: 0 };
-    this.packInflight.set(file, stream);
-    void this.fillPack(file, stream, prefetch ? undefined : first).catch((error) => {
-      for (const request of stream.pending) request.reject(error);
-      this.packInflight.delete(file);
+  private startPack(file: string, first?: PendingPage): void {
+    this.packInflight.set(file, {
+      abort: new AbortController(),
+      pending: new Set(first ? [first] : []),
+      received: 0,
     });
+    this.pumpPacks();
+  }
+
+  private pumpPacks() {
+    for (const [file, stream] of [...this.packInflight].slice(0, MAX_MEMORY_PACKS)) {
+      if (stream.started) continue;
+      stream.started = true;
+      void this.fillPack(file, stream).catch((error) => {
+        if (stream.abort.signal.aborted) return;
+        this.packInflight.delete(file);
+        for (const request of stream.pending) request.reject(error);
+        this.pumpPacks();
+      });
+    }
   }
 
   private resolveAvailable(stream: PackStream): void {
@@ -203,11 +240,11 @@ export class SeriesPageLoader {
     }
   }
 
-  private async fetchPack(file: string, range?: string): Promise<Response> {
+  private async fetchPack(file: string, stream: PackStream, range?: string): Promise<Response> {
     const res = await fetch(`${this.baseUrl}/${file}`, {
       credentials: "same-origin",
       redirect: "manual",
-      signal: this.abort.signal,
+      signal: stream.abort.signal,
       headers: range ? { Range: range } : undefined,
     });
     if (
@@ -239,7 +276,7 @@ export class SeriesPageLoader {
   private async fetchRange(request: PendingPage, stream: PackStream, size: number) {
     const { pack, offset, length, mime } = request.page;
     const interval = `${offset}-${offset + length - 1}`;
-    const res = await this.fetchPack(pack, `bytes=${interval}`);
+    const res = await this.fetchPack(pack, stream, `bytes=${interval}`);
     const contentRange = res.headers.get("Content-Range");
     const blob = await res.blob();
     if (contentRange && contentRange !== `bytes ${interval}/${size}`) return;
@@ -249,7 +286,7 @@ export class SeriesPageLoader {
   }
 
   private async streamPack(file: string, stream: PackStream, size: number): Promise<Blob> {
-    const res = await this.fetchPack(file);
+    const res = await this.fetchPack(file, stream);
     const reader = res.body?.getReader?.();
     if (!reader) return res.blob();
 
@@ -271,16 +308,17 @@ export class SeriesPageLoader {
     }
   }
 
-  private async fillPack(file: string, stream: PackStream, first?: PendingPage) {
+  private async fillPack(file: string, stream: PackStream) {
     const slug = this.manifest.seriesSlug;
     const size = this.manifest.packs[this.packOrderIndex.get(file)!].bytes;
     const cached = await readCachedPackBlob(slug, file).catch(() => null);
-    if (this.disposed) return;
+    if (stream.abort.signal.aborted) return;
     const cacheHit = cached?.size === size;
     let blob: Blob;
     if (cacheHit) {
       blob = cached;
     } else {
+      const first = [...stream.pending].find((request) => !request.prefetch);
       if (first && first.page.offset > RANGE_THRESHOLD) this.startRange(first, stream, size);
       try {
         blob = await this.streamPack(file, stream, size);
@@ -290,8 +328,9 @@ export class SeriesPageLoader {
         throw error;
       }
     }
-    if (this.disposed) return;
+    if (stream.abort.signal.aborted) return;
     this.packInflight.delete(file);
+    this.pumpPacks();
     this.putRamPack(file, blob);
     for (const { page, resolve } of stream.pending) {
       resolve({ blob: slicePage(blob, page), source: cacheHit ? "cache" : "network" });
@@ -330,7 +369,7 @@ export class SeriesPageLoader {
       throw new Error("SeriesPageLoader disposed");
     }
 
-    await this.predecode(url);
+    if (!highRes(page)) await this.predecode(url);
     if (this.disposed) {
       URL.revokeObjectURL(url);
       throw new Error("SeriesPageLoader disposed");
@@ -355,25 +394,22 @@ export class SeriesPageLoader {
   }
 
   private evictUrlsIfNeeded(): void {
-    while (this.urlCache.size > MAX_CACHED_OBJECT_URLS) {
-      const oldestKey = this.urlCache.keys().next().value;
-      if (oldestKey === undefined) break;
-      const entry = this.urlCache.get(oldestKey);
-      this.urlCache.delete(oldestKey);
-      if (entry) {
-        URL.revokeObjectURL(entry.url);
-        this.onEvict?.(oldestKey);
-      }
+    const weight = (i: number) => (highRes(this.manifest.pages[i]) ? 6 : 1);
+    let cost = 0;
+    for (const i of this.urlCache.keys()) cost += weight(i);
+    for (const [index, entry] of this.urlCache) {
+      if (cost <= MAX_CACHED_OBJECT_URLS) break;
+      if (this.active.has(index)) continue;
+      this.urlCache.delete(index);
+      cost -= weight(index);
+      URL.revokeObjectURL(entry.url);
+      this.onEvict?.(index);
     }
   }
 
   dispose(): void {
     this.disposed = true;
-    this.abort.abort();
-    for (const stream of this.packInflight.values()) {
-      for (const pending of stream.pending) pending.reject(new Error("SeriesPageLoader disposed"));
-      stream.pending.clear();
-    }
+    this.setWindow([]);
     for (const entry of this.urlCache.values()) {
       URL.revokeObjectURL(entry.url);
     }

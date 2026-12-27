@@ -38,7 +38,9 @@ const emit = defineEmits<{
 
 const containerEl = ref<HTMLElement | null>(null);
 let items: HTMLElement[] = [];
-let observer: IntersectionObserver | null = null;
+const first = ref(0);
+const last = ref(-1);
+let observer: ResizeObserver;
 let scrollRaf = 0;
 let jumpTop: number | null = null;
 
@@ -80,20 +82,11 @@ function pageImgStyle(page: PageEntry) {
   };
 }
 
-function requestNearby(index: number) {
-  const start = Math.max(0, index - 2);
-  const end = Math.min(items.length, index + 3);
-  emit(
-    "requestPages",
-    Array.from({ length: end - start }, (_, i) => start + i),
-  );
+function inWindow(index: number) {
+  return index >= first.value && index <= last.value;
 }
 
-function updateActivePageFromScroll() {
-  scrollRaf = 0;
-  const container = containerEl.value;
-  if (!container || !items.length) return;
-  const anchor = container.scrollTop + container.clientHeight * 0.35;
+function pageAt(anchor: number) {
   let lo = 0;
   let hi = items.length - 1;
   while (lo < hi) {
@@ -101,12 +94,33 @@ function updateActivePageFromScroll() {
     if (items[mid].offsetTop <= anchor) lo = mid;
     else hi = mid - 1;
   }
+  return lo;
+}
+
+function updateWindow() {
+  const container = containerEl.value;
+  if (!container || !items.length) return;
+  const start = Math.max(0, pageAt(container.scrollTop) - 2);
+  const end = Math.min(items.length - 1, pageAt(container.scrollTop + container.clientHeight) + 2);
+  if (first.value === start && last.value === end) return;
+  first.value = start;
+  last.value = end;
+  emit(
+    "requestPages",
+    Array.from({ length: end - start + 1 }, (_, i) => start + i),
+  );
+}
+
+function updateActivePageFromScroll() {
+  scrollRaf = 0;
+  const container = containerEl.value;
+  if (!container || !items.length) return;
   const atEnd = container.scrollTop + container.clientHeight >= container.scrollHeight - 1;
-  const index = atEnd ? items.length - 1 : lo;
-  if (index !== props.currentPageIndex) {
-    emit("pageChange", index);
-    if (!observer) requestNearby(index);
-  }
+  const index = atEnd
+    ? items.length - 1
+    : pageAt(container.scrollTop + container.clientHeight * 0.35);
+  if (index !== props.currentPageIndex) emit("pageChange", index);
+  updateWindow();
 }
 
 function handleScroll() {
@@ -143,7 +157,7 @@ function scrollToPage(index: number) {
   scrollRaf = 0;
   container.scrollTop = items[index].offsetTop;
   jumpTop = container.scrollTop;
-  if (!observer) requestNearby(index);
+  updateWindow();
 }
 
 defineExpose({ scrollToPage, scrollScreen });
@@ -158,18 +172,8 @@ watch(
 onMounted(() => {
   const root = containerEl.value!;
   items = Array.from(root.querySelectorAll<HTMLElement>(".vertical-page-item"));
-  if (typeof IntersectionObserver !== "undefined") {
-    observer = new IntersectionObserver(
-      (entries) => {
-        const indices = entries
-          .filter((entry) => entry.isIntersecting)
-          .map((entry) => Number((entry.target as HTMLElement).dataset.pageIndex));
-        if (indices.length) emit("requestPages", indices);
-      },
-      { root, rootMargin: "900px 0px 1200px" },
-    );
-    for (const item of items) observer.observe(item);
-  }
+  observer = new ResizeObserver(updateWindow);
+  observer.observe(root);
   scrollToPage(props.currentPageIndex);
 });
 
@@ -192,13 +196,19 @@ onUnmounted(() => {
       <div
         v-for="(page, localIdx) in pages"
         :key="page.index"
-        v-memo="[locale, pageUrls[page.index], pageErrors[page.index], cropMargins]"
+        v-memo="[
+          locale,
+          inWindow(localIdx),
+          pageUrls[page.index],
+          pageErrors[page.index],
+          cropMargins,
+        ]"
         class="vertical-page-item"
         :style="pageBoxStyle(page)"
         :data-page-index="localIdx"
       >
         <img
-          v-if="pageUrls[page.index]"
+          v-if="inWindow(localIdx) && pageUrls[page.index]"
           :src="pageUrls[page.index]"
           :alt="t('page', { page: localIdx + 1 })"
           class="vertical-page-img"

@@ -77,6 +77,7 @@ export function attachStageGestures(
   let pinchStartMid: Point = { x: 0, y: 0 };
   let pinchOriginTx = 0;
   let pinchOriginTy = 0;
+  let pinchFocus: Point = { x: 0, y: 0 };
 
   let lastTapTime = 0;
   let lastTapPoint: Point | null = null;
@@ -87,8 +88,9 @@ export function attachStageGestures(
       return { tx: 0, ty: 0 };
     }
     const rect = element.getBoundingClientRect();
-    const maxTx = ((nextScale - 1) * rect.width) / 2;
-    const maxTy = ((nextScale - 1) * rect.height) / 2;
+    const canvas = element.firstElementChild;
+    const maxTx = ((nextScale - 1) * Math.max(rect.width, canvas?.clientWidth ?? 0)) / 2;
+    const maxTy = ((nextScale - 1) * Math.max(rect.height, canvas?.clientHeight ?? 0)) / 2;
     return {
       tx: Math.max(-maxTx, Math.min(maxTx, nextTx)),
       ty: Math.max(-maxTy, Math.min(maxTy, nextTy)),
@@ -199,6 +201,11 @@ export function attachStageGestures(
       pinchStartMid = midpoint(p1, p2);
       pinchOriginTx = tx;
       pinchOriginTy = ty;
+      const rect = (element.firstElementChild ?? element).getBoundingClientRect();
+      pinchFocus = {
+        x: pinchStartMid.x - rect.left - rect.width / 2,
+        y: pinchStartMid.y - rect.top - rect.height / 2,
+      };
     }
   };
 
@@ -220,8 +227,9 @@ export function attachStageGestures(
         MIN_SCALE,
         Math.min(MAX_SCALE, pinchStartScale * (currentDist / pinchStartDist)),
       );
-      const nextTx = pinchOriginTx + (currentMid.x - pinchStartMid.x);
-      const nextTy = pinchOriginTy + (currentMid.y - pinchStartMid.y);
+      const growth = nextScale / pinchStartScale - 1;
+      const nextTx = pinchOriginTx + currentMid.x - pinchStartMid.x - pinchFocus.x * growth;
+      const nextTy = pinchOriginTy + currentMid.y - pinchStartMid.y - pinchFocus.y * growth;
       const clamped = clampPan(nextScale, nextTx, nextTy);
       scale = nextScale;
       tx = clamped.tx;
@@ -390,6 +398,11 @@ export function attachStageGestures(
     }
   };
 
+  // Keep two-finger gestures out of the native fit-mode scroller.
+  const onTouchMove = (e: TouchEvent) => {
+    if (pointers.size === 2 && e.cancelable) e.preventDefault();
+  };
+  element.addEventListener("touchmove", onTouchMove, { passive: false });
   element.addEventListener("pointerdown", onPointerDown);
   element.addEventListener("pointermove", onPointerMove);
   element.addEventListener("pointerup", onPointerUp);
@@ -400,6 +413,7 @@ export function attachStageGestures(
     setZoom: (s) => setZoom(s),
     destroy() {
       if (singleTapTimer !== null) window.clearTimeout(singleTapTimer);
+      element.removeEventListener("touchmove", onTouchMove);
       element.removeEventListener("pointerdown", onPointerDown);
       element.removeEventListener("pointermove", onPointerMove);
       element.removeEventListener("pointerup", onPointerUp);

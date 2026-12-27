@@ -8,10 +8,11 @@ import { fetchSeriesDetail, formatBytes } from "../lib/api.ts";
 import {
   downloadSeriesOffline,
   downloadUnitOffline,
-  getCachedLibrary,
+  getCachedSeries,
+  saveCachedSeries,
   listLocalProgress,
   listOfflineUnits,
-  readOfflineAssetBlob,
+  readOfflineCovers,
   removeSeriesOffline,
   removeUnitOffline,
   type OfflineUnitRecord,
@@ -97,22 +98,7 @@ async function refreshOfflineState() {
   for (const url of Object.values(offlineCoverUrls.value)) {
     URL.revokeObjectURL(url);
   }
-  const nextCovers: Record<string, string> = {};
-  if (offlineUnits.value.length > 0) {
-    const seriesBlob = await readOfflineAssetBlob(props.series, "cover.webp");
-    if (seriesBlob) {
-      nextCovers["series"] = URL.createObjectURL(seriesBlob);
-    }
-    for (const rec of offlineUnits.value) {
-      if (rec.coverRelPath && rec.coverRelPath !== "cover.webp") {
-        const unitBlob = await readOfflineAssetBlob(props.series, rec.coverRelPath);
-        if (unitBlob) {
-          nextCovers[rec.unitId] = URL.createObjectURL(unitBlob);
-        }
-      }
-    }
-  }
-  offlineCoverUrls.value = nextCovers;
+  offlineCoverUrls.value = await readOfflineCovers(offlineUnits.value);
 }
 
 async function loadSeries() {
@@ -123,9 +109,9 @@ async function loadSeries() {
     try {
       const res = await fetchSeriesDetail(props.series);
       seriesData.value = mergeLocalProgress(res.series, locals);
+      void saveCachedSeries(res.series).catch(() => {});
     } catch (err) {
-      const cached = await getCachedLibrary();
-      const found = cached?.series.find((s) => s.slug === props.series);
+      const found = await getCachedSeries(props.series);
       if (found) {
         seriesData.value = mergeLocalProgress(found, locals);
       } else {
@@ -173,10 +159,10 @@ async function handleDownloadSeries() {
     await downloadSeriesOffline(props.series, (f) => {
       downloadFraction.value = { ...downloadFraction.value, series: f };
     });
-    await refreshOfflineState();
   } catch {
     error.value = "downloadError";
   } finally {
+    await refreshOfflineState();
     const next = { ...downloadFraction.value };
     delete next.series;
     downloadFraction.value = next;
@@ -190,11 +176,11 @@ async function handleRemoveSeries() {
 }
 
 function seriesCoverSrc(): string {
-  return offlineCoverUrls.value.series ?? seriesData.value?.coverPath ?? "";
+  return offlineCoverUrls.value[props.series] ?? seriesData.value?.coverPath ?? "";
 }
 
 function unitCoverSrc(unit: UnitSummary): string {
-  return offlineCoverUrls.value[unit.id] ?? offlineCoverUrls.value.series ?? unit.coverPath;
+  return offlineCoverUrls.value[unit.id] ?? offlineCoverUrls.value[props.series] ?? unit.coverPath;
 }
 
 watch(

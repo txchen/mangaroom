@@ -15,7 +15,7 @@ import {
   getCachedLibrary,
   listLocalProgress,
   listOfflineUnits,
-  readOfflineAssetBlob,
+  readOfflineCovers,
   saveCachedLibrary,
   type OfflineUnitRecord,
 } from "../lib/storage.ts";
@@ -109,24 +109,7 @@ async function refreshOfflineState() {
     URL.revokeObjectURL(url);
   }
 
-  const nextCovers: Record<string, string> = {};
-  const seenSeries = new Set<string>();
-  for (const rec of records) {
-    if (!seenSeries.has(rec.seriesSlug)) {
-      seenSeries.add(rec.seriesSlug);
-      const seriesBlob = await readOfflineAssetBlob(rec.seriesSlug, "cover.webp");
-      if (seriesBlob) {
-        nextCovers[`series:${rec.seriesSlug}`] = URL.createObjectURL(seriesBlob);
-      }
-    }
-    if (rec.coverRelPath && rec.coverRelPath !== "cover.webp") {
-      const unitBlob = await readOfflineAssetBlob(rec.seriesSlug, rec.coverRelPath);
-      if (unitBlob) {
-        nextCovers[`unit:${rec.unitId}`] = URL.createObjectURL(unitBlob);
-      }
-    }
-  }
-  offlineCoverUrls.value = nextCovers;
+  offlineCoverUrls.value = await readOfflineCovers(records);
 }
 
 async function loadLibrary() {
@@ -154,13 +137,13 @@ async function loadLibrary() {
 }
 
 function seriesCoverSrc(series: SeriesSummary): string {
-  return offlineCoverUrls.value[`series:${series.slug}`] ?? series.coverPath;
+  return offlineCoverUrls.value[series.slug] ?? series.coverPath;
 }
 
 function continueCoverSrc(item: ContinueReadingItem): string {
   return (
-    offlineCoverUrls.value[`unit:${item.unit.id}`] ??
-    offlineCoverUrls.value[`series:${item.seriesSlug}`] ??
+    offlineCoverUrls.value[item.unit.id] ??
+    offlineCoverUrls.value[item.seriesSlug] ??
     item.unit.coverPath
   );
 }

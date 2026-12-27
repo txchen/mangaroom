@@ -207,6 +207,7 @@ test.describe("MangaRoom E2E", () => {
 
     const spreadCanvas = page.locator('[data-testid="spread-canvas"]');
     await expect(spreadCanvas).toHaveAttribute("data-slot-pages", "0,1");
+    await expect(spreadCanvas).toHaveCSS("gap", "0px");
 
     const frames = page.locator(".page-frame");
     await expect(frames).toHaveCount(2);
@@ -455,6 +456,82 @@ test.describe("MangaRoom E2E", () => {
     expect(serverProgress.progress?.pageIndex).toBe(3);
   });
 
+  test("a failed series download keeps the completed volume and offline covers", async ({
+    page,
+    context,
+  }) => {
+    await page.goto("/series/kiri-no-machi");
+    await page.evaluate(async () => {
+      await navigator.serviceWorker.ready;
+    });
+    await page.reload();
+    let packs = 0;
+    await page.route("**/pack-*.bin", (route) =>
+      ++packs === 2 ? route.abort() : route.continue(),
+    );
+    await page.getByTestId("download-series-btn").click();
+    await expect(page.getByRole("alert")).toBeVisible();
+    await expect(page.getByTestId("offline-badge")).toHaveCount(1);
+    await context.setOffline(true);
+    await page.reload();
+    await expect(page.locator(".hero-cover")).toHaveAttribute("src", /^blob:/);
+    await expect(page.locator(".volume-card .cover-img").last()).toHaveAttribute("src", /^blob:/);
+    await expect(page.locator(".volume-card").first().getByTestId("offline-badge")).toBeVisible();
+  });
+
+  test("fit scrolling allows native pan and a pinch anchors the off-center detail", async ({
+    page,
+  }) => {
+    await openMobileReader(page, "akane-signal/ch-01");
+    await openSettings(page);
+    await page.getByTestId("fit-height").click();
+    await page.getByTestId("close-settings").click();
+    const stage = page.getByTestId("reader-stage");
+    await expect(stage).toHaveCSS("touch-action", "pan-x pan-y");
+    const canvas = page.getByTestId("spread-canvas");
+    const before = (await canvas.boundingBox())!;
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+    for (const radius of [30, 60, 0]) {
+      await cdp.send("Input.dispatchTouchEvent", {
+        type: !radius ? "touchEnd" : radius === 30 ? "touchStart" : "touchMove",
+        touchPoints: radius ? [120 - radius, 120 + radius].map((x) => ({ x, y: 200 })) : [],
+      });
+    }
+    await expect(stage).toHaveCSS("touch-action", "none");
+    const after = (await canvas.boundingBox())!;
+    expect(after.width).toBeCloseTo(before.width * 2, 0);
+    expect(after.x + 2 * (120 - before.x)).toBeCloseTo(120, 0);
+    expect(after.y + 2 * (200 - before.y)).toBeCloseTo(200, 0);
+  });
+
+  test("late progress acknowledgement cannot roll back a newer unsynced page", async ({ page }) => {
+    await setProgress(page, "akane-signal/ch-01", 0, 8);
+    await openMobileReader(page, "akane-signal/ch-01");
+    let release!: () => void;
+    const delay = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await page.route("**/progress", async (route) => {
+      if (route.request().method() !== "PUT") return route.continue();
+      if (route.request().postDataJSON().pageIndex === 2) return route.abort();
+      const response = await route.fetch();
+      await delay;
+      await route.fulfill({ response });
+    });
+    const first = page.waitForResponse("**/progress");
+    for (const index of [1, 2]) {
+      const sent = page.waitForRequest("**/progress");
+      await page.keyboard.press("ArrowLeft");
+      await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+      expect((await sent).postDataJSON().pageIndex).toBe(index);
+    }
+    release();
+    await (await first).finished();
+    await page.reload();
+    await expect(page.getByTestId("corner-page-badge")).toHaveText("3 / 8");
+  });
+
   test("Series layout and direction hints yield to explicit device settings", async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.route("**/c/kiri-no-machi/manifest.json", async (route) => {
@@ -505,6 +582,8 @@ test.describe("MangaRoom E2E", () => {
     await expect(page.getByTestId("corner-page-badge")).toHaveText("18 / 25");
     await expect(later.locator("img")).toBeVisible();
     expect((await later.boundingBox())!.height).toBe(placeholderHeight);
+    await expect(strip.locator('[data-page-index="0"] img')).toHaveCount(0);
+    expect(await strip.locator("img").count()).toBeLessThanOrEqual(8);
     const response = await saved;
     expect(response.status()).toBe(200);
     expect(response.request().postDataJSON().readingMode).toBe("single");
@@ -553,7 +632,20 @@ test.describe("MangaRoom E2E", () => {
     await page.mouse.up();
     await expect(badge).toHaveText("3 / 8");
     await showHud(page);
-    await expect(page.getByTestId("page-scrubber")).toHaveAttribute("dir", "ltr");
+    const slider = page.getByTestId("page-scrubber");
+    await expect(slider).toHaveAttribute("dir", "ltr");
+    await slider.evaluate(async (input: HTMLInputElement) => {
+      for (const value of [3, 4, 5]) {
+        input.valueAsNumber = value;
+        input.dispatchEvent(new Event("input"));
+        await Promise.resolve();
+      }
+    });
+    await expect(page.getByTestId("page-counter")).toHaveText("6 / 8");
+    const canvas = page.getByTestId("spread-canvas");
+    await expect(canvas).toHaveAttribute("data-slot-pages", "2");
+    await slider.dispatchEvent("change");
+    await expect(canvas).toHaveAttribute("data-slot-pages", "5");
     await page.getByTestId("reader-back-link").click();
     await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute("content", "#fafafa");
   });
@@ -584,10 +676,11 @@ test.describe("MangaRoom E2E", () => {
       "data-drawer-unit",
       "ch-01",
     );
+    await setProgress(page, "akane-signal/ch-02-5", 3, 6);
     await picker.locator('[data-drawer-unit="ch-02-5"]').click();
     await expect(picker).toBeHidden();
     await expect(page).toHaveURL(/ch-02-5$/);
-    await expect(page.getByTestId("corner-page-badge")).toHaveText("1 / 6");
+    await expect(page.getByTestId("corner-page-badge")).toHaveText("4 / 6");
     await showHud(page);
     await expect(page.getByTestId("next-unit")).toBeDisabled();
   });
