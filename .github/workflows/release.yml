@@ -1,0 +1,100 @@
+# Publish only from a published GitHub Release or a manual run for an existing tag.
+# npm trusts this repository and workflow filename; no long-lived npm token is needed.
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish (for example v0.1.1)
+        required: true
+        type: string
+      dry_run:
+        description: Build, pack and check npm Trusted Publishing without publishing
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      # Trusted Publishing needs npm 11.5.1 or newer.
+      - run: npm install --global npm@11
+
+      - name: Check the tag matches package.json
+        id: version
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::Tag $TAG does not match package.json version $version (expected v$version)."
+            exit 1
+          fi
+          # A dry run still builds and tests an already published version.
+          if [ "$DRY_RUN" != "true" ] && npm view "mangaroom@$version" version >/dev/null 2>&1; then
+            echo "::notice::mangaroom@$version is already on npm; nothing to publish."
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.version.outputs.published != 'true'
+        run: npm ci
+
+      - if: steps.version.outputs.published != 'true'
+        run: npm run lint
+
+      - if: steps.version.outputs.published != 'true'
+        run: npm run typecheck
+
+      - if: steps.version.outputs.published != 'true'
+        run: npm test
+
+      - if: steps.version.outputs.published != 'true'
+        run: npm run build:pkg
+
+      - if: inputs.dry_run
+        run: npm pack --dry-run
+
+      - name: Check npm Trusted Publishing
+        if: inputs.dry_run
+        shell: bash
+        run: |
+          id_token=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=npm:registry.npmjs.org" | jq -er '.value | select(length > 0)')
+          echo "::add-mask::$id_token"
+          response=$(mktemp)
+          trap 'rm -f "$response"' EXIT
+          status=$(curl -sS -o "$response" -w '%{http_code}' -X POST -H "Authorization: Bearer $id_token" \
+            https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/mangaroom)
+          if [[ "$status" == 2?? ]] && jq -e '.token | length > 0' "$response" >/dev/null; then
+            echo "npm Trusted Publishing accepts this workflow."
+          else
+            echo "::error::npm rejected the OIDC exchange (HTTP $status). If mangaroom is new, publish its first version manually. Then configure GitHub Actions as a Trusted Publisher for this repository and release.yml on npmjs.com."
+            exit 1
+          fi
+
+      - if: steps.version.outputs.published != 'true' && !inputs.dry_run
+        run: npm publish --access public
