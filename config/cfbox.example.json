@@ -1,0 +1,8 @@
+{
+  "worker": "mangaroom_assets",
+  "ledger": "assets-manifest",
+  "compatibilityDate": "2025-04-01",
+  "htmlHandling": "none",
+  "notFoundHandling": "none",
+  "noWorkersDev": true
+}

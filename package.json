@@ -1,0 +1,78 @@
+{
+  "name": "mangaroom",
+  "version": "0.1.0",
+  "private": false,
+  "description": "Self-hosted manga library and offline reader for Cloudflare Workers",
+  "license": "LicenseRef-MITNC-1.0",
+  "author": "Tianxiang Chen",
+  "bin": {
+    "mangaroom": "./cli/mangaroom.mjs"
+  },
+  "files": [
+    "cli",
+    "config",
+    "dist",
+    "docs",
+    "migrations",
+    "LICENSE",
+    "README.md"
+  ],
+  "type": "module",
+  "exports": {
+    "./config": {
+      "types": "./config/index.d.ts",
+      "default": "./config/index.mjs"
+    }
+  },
+  "scripts": {
+    "dev": "vp dev",
+    "build": "vp build",
+    "preview": "vp preview",
+    "fmt": "vp fmt",
+    "lint": "vp lint",
+    "cf-typegen": "vp exec cf workers types",
+    "typecheck": "vp run cf-typegen && vp exec vue-tsc --noEmit -p tsconfig.app.json && vp exec tsc --noEmit -p tsconfig.worker.json && vp exec tsc --noEmit -p tsconfig.node.json",
+    "check": "vp lint && vp run typecheck",
+    "test": "vp test run && node --test test/*.test.mjs",
+    "test:unit": "npm test",
+    "test:e2e": "vp exec playwright test",
+    "sample:generate": "node scripts/generate-sample-manga.mjs",
+    "sample:ingest": "node scripts/ingest.mjs --manifest .work/sample-src/ingest-plan.json",
+    "manga:publish": "node cli/mangaroom.mjs publish",
+    "manga:remove": "node cli/mangaroom.mjs remove",
+    "manga:from-suwayomi": "node cli/mangaroom.mjs from-suwayomi",
+    "db:migrate:local": "node scripts/db-local.mjs migrate",
+    "db:seed:local": "node scripts/db-local.mjs seed",
+    "sample:build": "npm run sample:generate && npm run sample:ingest && npm run db:migrate:local && npm run db:seed:local",
+    "build:pkg": "npm run build && node scripts/package.mjs",
+    "prepack": "npm run build:pkg"
+  },
+  "dependencies": {
+    "@cloudflare/build-output-utils": "0.9.0",
+    "@cloudflare/config": "0.24.1",
+    "cf": "1.0.0-beta.14",
+    "fflate": "^0.8.2",
+    "sharp": "^0.34.5"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "2.0.0-beta.sha-91c870c02",
+    "@playwright/test": "1.64.0",
+    "@types/node": "^24.13.3",
+    "@vitejs/plugin-vue": "^6.0.8",
+    "@vue/tsconfig": "^0.9.1",
+    "jose": "^6.2.12",
+    "miniflare": "5.20261006.1-alpha",
+    "typescript": "~6.0.2",
+    "vite": "npm:@voidzero-dev/vite-plus-core@1.1.0",
+    "vite-plus": "1.1.0",
+    "vue": "^3.5.42",
+    "vue-router": "^5.4.0",
+    "vue-tsc": "^3.3.11"
+  },
+  "overrides": {
+    "vite": "npm:@voidzero-dev/vite-plus-core@1.1.0"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

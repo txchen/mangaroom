@@ -1,0 +1,797 @@
+import { expect, test, type Page } from "@playwright/test";
+
+async function openMobileReader(page: Page, path: string) {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/read/" + path);
+  await expect(page.locator("img.page-image").first()).toBeVisible();
+}
+
+async function showHud(page: Page) {
+  await page.mouse.click(195, 422);
+  await expect(page.locator(".reader-root")).toHaveAttribute("data-hud-visible", "true");
+}
+
+async function openSettings(page: Page) {
+  await showHud(page);
+  await page.getByTestId("open-settings").click();
+  await expect(page.getByTestId("settings-sheet")).toBeVisible();
+}
+
+async function setProgress(page: Page, id: string, pageIndex: number, totalPages: number) {
+  const url = "/api/volumes/" + encodeURIComponent(id) + "/progress";
+  const { progress } = await (await page.request.get(url)).json();
+  const result = await page.request.put(url, {
+    data: {
+      pageIndex,
+      totalPages,
+      readingMode: "single",
+      spreadOffset: false,
+      cropMargins: true,
+      version: (progress?.version ?? 0) + 1,
+    },
+  });
+  expect(result.ok()).toBeTruthy();
+}
+
+test.describe("MangaRoom E2E", () => {
+  test("1. Series bookshelf -> Series Detail -> Reader loads immutable whole packs (200 OK, zero Range requests)", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+
+    const packRequests: Array<{
+      url: string;
+      status: number;
+      hadRangeHeader: boolean;
+      cacheControl: string | null;
+    }> = [];
+    page.on("response", (res) => {
+      if (res.url().includes("/c/kiri-no-machi/pack-") && res.url().endsWith(".bin")) {
+        const reqHeaders = res.request().headers();
+        packRequests.push({
+          url: res.url(),
+          status: res.status(),
+          hadRangeHeader: Boolean(reqHeaders.range),
+          cacheControl: res.headers()["cache-control"] ?? null,
+        });
+      }
+    });
+
+    await page.goto("/");
+
+    const kiriCard = page.locator('[data-series-slug="kiri-no-machi"]');
+    const akaneCard = page.locator('[data-series-slug="akane-signal"]');
+    await expect(kiriCard).toBeVisible();
+    await expect(akaneCard).toBeVisible();
+    await expect(kiriCard).toContainText("2 Vols");
+    await expect(akaneCard).toContainText("3 Chs");
+
+    // Verify series covers decoded cleanly.
+    for (const card of [kiriCard, akaneCard]) {
+      const cover = card.locator("img.cover-img");
+      await expect(cover).toBeVisible();
+      await expect
+        .poll(async () => cover.evaluate((img: HTMLImageElement) => img.naturalWidth))
+        .toBeGreaterThan(0);
+    }
+
+    // Navigate to Series Detail for Kiri no Machi -> shows volume cover grid.
+    await kiriCard.locator("a.series-link").click();
+    await expect(page).toHaveURL(/\/series\/kiri-no-machi$/);
+    const vol1Card = page.locator('[data-unit-id="kiri-no-machi/vol-01"]');
+    const vol2Card = page.locator('[data-unit-id="kiri-no-machi/vol-02"]');
+    await expect(vol1Card).toBeVisible();
+    await expect(vol2Card).toBeVisible();
+    await expect(page.locator(".hero-original")).toHaveText("霧の街");
+    await expect(page.locator(".hero-labels span")).toHaveText([
+      "Completed",
+      "Mystery",
+      "Adventure",
+    ]);
+
+    // Open Vol. 1: HUD hidden, page decodes from whole-pack 200 OK immutable response with ZERO Range requests.
+    await vol1Card.locator("a.volume-link").click();
+    await expect(page).toHaveURL(/\/read\/kiri-no-machi\/vol-01$/);
+    await expect(page.locator(".reader-root")).toHaveAttribute("data-hud-visible", "false");
+
+    const firstImg = page.locator("img.page-image").first();
+    await expect(firstImg).toBeVisible();
+    await expect
+      .poll(async () => firstImg.evaluate((img: HTMLImageElement) => img.naturalWidth))
+      .toBeGreaterThan(0);
+
+    await expect.poll(() => packRequests.length).toBeGreaterThan(0);
+    expect(packRequests.every((r) => r.status === 200)).toBe(true);
+    expect(packRequests.every((r) => !r.hadRangeHeader)).toBe(true);
+    expect(packRequests[0]?.cacheControl).toContain("immutable");
+  });
+
+  test("2. Chapter series detail + seamless next/prev chapter chaining (Ch. 1 -> Ch. 2 -> Ch. 2.5)", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/series/akane-signal");
+
+    await expect(page.getByRole("heading", { name: "Akane Signal" })).toBeVisible();
+    const rows = page.locator("ul.chapter-list li.chapter-row");
+    await expect(rows).toHaveCount(3);
+    await expect(rows.nth(0)).toHaveAttribute("data-unit-id", "akane-signal/ch-01");
+    await expect(rows.nth(1)).toHaveAttribute("data-unit-id", "akane-signal/ch-02");
+    await expect(rows.nth(2)).toHaveAttribute("data-unit-id", "akane-signal/ch-02-5");
+
+    // Open Ch. 1 (8 pages).
+    await rows.nth(0).locator("a.chapter-link").click();
+    await expect(page).toHaveURL(/\/read\/akane-signal\/ch-01$/);
+    const cornerBadge = page.locator('[data-testid="corner-page-badge"]');
+    await expect(cornerBadge).toHaveText("1 / 8");
+
+    // The transition is reversible without leaving the chapter.
+    const stage = page.locator('[data-testid="reader-stage"]');
+    const box = (await stage.boundingBox())!;
+    await page.mouse.click(box.x + box.width * 0.5, box.y + box.height * 0.5);
+    await page.locator('[data-testid="page-counter"]').click();
+    await page.locator("#jump-page").fill("8");
+    await page.locator("#jump-page").press("Enter");
+    await expect(page.locator('[data-testid="page-counter"]')).toHaveText("8 / 8");
+
+    const card = page.getByTestId("transition-card");
+    await page.keyboard.press("ArrowLeft");
+    await expect(card).toContainText("Finished: Ch. 1");
+    await expect(card).toContainText("Next: Ch. 2");
+    await page.keyboard.press("ArrowRight");
+    await expect(cornerBadge).toHaveText("8 / 8");
+    await page.mouse.click(65, 400);
+    await expect(card).toBeVisible();
+    await page.keyboard.press("ArrowLeft");
+    await expect(page).toHaveURL(/\/read\/akane-signal\/ch-02$/);
+    await expect(cornerBadge).toHaveText("1 / 8");
+    await expect(page.locator('[data-testid="unit-toast"]')).toContainText("Ch. 2");
+
+    await page.keyboard.press("ArrowRight");
+    await expect(card).toContainText("Previous: Ch. 1");
+    await page.keyboard.press("ArrowLeft");
+    await expect(cornerBadge).toHaveText("1 / 8");
+
+    // Exercise the old Android fallbacks for dialogs and the next unit toast.
+    await page.evaluate(() => {
+      Reflect.deleteProperty(HTMLElement.prototype, "showPopover");
+      Reflect.deleteProperty(HTMLElement.prototype, "hidePopover");
+      Reflect.deleteProperty(HTMLDialogElement.prototype, "closedBy");
+    });
+    // Disable transitions and confirm single-step chaining in both directions.
+    await openSettings(page);
+    await page.getByTestId("toggle-transition-card").uncheck();
+    await page.getByTestId("close-settings").click();
+    await page.locator('[data-testid="page-counter"]').click();
+    await page.locator("#jump-page").fill("8");
+    await page.locator("#jump-page").press("Enter");
+    await page.keyboard.press("ArrowLeft");
+    await expect(page).toHaveURL(/\/read\/akane-signal\/ch-02-5$/);
+    await expect(cornerBadge).toHaveText("1 / 6");
+    await expect(page.locator('[data-testid="unit-toast"]')).toContainText("Ch. 2.5");
+    await expect(page.getByTestId("unit-toast")).toBeVisible();
+
+    // Pressing ArrowRight on page 1 of Ch. 2.5 chains back to last slot of Ch. 2 (8 / 8)!
+    await page.keyboard.press("ArrowRight");
+    await expect(page).toHaveURL(/\/read\/akane-signal\/ch-02$/);
+    await expect(cornerBadge).toHaveText("8 / 8");
+
+    // Reveal HUD and verify back arrow navigates to /series/akane-signal.
+    await page.mouse.click(box.x + box.width * 0.5, box.y + box.height * 0.5);
+    await page.locator('[data-testid="reader-back-link"]').click();
+    await expect(page).toHaveURL(/\/series\/akane-signal$/);
+  });
+
+  test("3. Desktop landscape RTL double-page pairing, Settings Sheet cover offset & crop, and wide spread solo", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto("/read/kiri-no-machi/vol-01");
+
+    const root = page.locator(".reader-root");
+    await expect(root).toHaveAttribute("data-reading-mode", "double");
+    await expect(root).toHaveAttribute("data-hud-visible", "false");
+    await expect(root).toHaveAttribute("data-crop-margins", "true");
+    // Gestures are disabled until the manifest and saved progress are ready.
+    await expect(page.getByTestId("spread-canvas")).toBeVisible();
+
+    const stage = page.locator('[data-testid="reader-stage"]');
+    const box = (await stage.boundingBox())!;
+
+    await page.mouse.click(box.x + box.width * 0.5, box.y + box.height * 0.5);
+    await expect(root).toHaveAttribute("data-hud-visible", "true");
+    await page.locator('[data-testid="page-counter"]').click();
+    const jumpInput = page.locator("#jump-page");
+    await jumpInput.fill("1");
+    await jumpInput.press("Enter");
+
+    const spreadCanvas = page.locator('[data-testid="spread-canvas"]');
+    await expect(spreadCanvas).toHaveAttribute("data-slot-pages", "0,1");
+
+    const frames = page.locator(".page-frame");
+    await expect(frames).toHaveCount(2);
+    await expect(frames.nth(0)).toHaveAttribute("data-page-index", "1");
+    await expect(frames.nth(1)).toHaveAttribute("data-page-index", "0");
+
+    // Enable Cover Offset -> page 0 renders solo.
+    await page.locator('[data-testid="open-settings"]').click();
+    const settingsSheet = page.locator('[data-testid="settings-sheet"]');
+    await expect(settingsSheet).toBeVisible();
+    await page.locator('[data-testid="toggle-offset"]').click();
+    await page.locator('[data-testid="close-settings"]').click();
+    await expect(settingsSheet).toBeHidden();
+
+    await expect(root).toHaveAttribute("data-spread-offset", "true");
+    await expect(spreadCanvas).toHaveAttribute("data-slot-pages", "0");
+    await expect(frames).toHaveCount(1);
+
+    // ArrowLeft advances RTL to [1, 2] and auto-hides the HUD.
+    await page.keyboard.press("ArrowLeft");
+    await expect(root).toHaveAttribute("data-hud-visible", "false");
+    await expect(spreadCanvas).toHaveAttribute("data-slot-pages", "1,2");
+    await expect(frames.nth(0)).toHaveAttribute("data-page-index", "2");
+    await expect(frames.nth(1)).toHaveAttribute("data-page-index", "1");
+
+    // Interior mono page 1 is cropped by default (> 105% inner img width).
+    const page1Frame = page.locator('.page-frame[data-page-index="1"]');
+    await expect(page1Frame).toHaveAttribute("data-cropped", "true");
+    const croppedImgWidthPercent = await page1Frame
+      .locator("img.page-image")
+      .evaluate((el: HTMLElement) => Number.parseFloat(el.style.width));
+    expect(croppedImgWidthPercent).toBeGreaterThan(105);
+
+    // Jump to page 10 (index 9, wide isSpread page) -> renders solo centered unsplit on desktop.
+    await page.mouse.click(box.x + box.width * 0.5, box.y + box.height * 0.5);
+    await page.locator('[data-testid="page-counter"]').click();
+    await page.locator("#jump-page").fill("10");
+    await page.locator("#jump-page").press("Enter");
+    await expect(spreadCanvas).toHaveAttribute("data-slot-wide", "true");
+    await expect(spreadCanvas).toHaveAttribute("data-split-half", "none");
+    await expect(spreadCanvas).toHaveAttribute("data-slot-pages", "9");
+    await expect(frames).toHaveCount(1);
+    await expect(frames.first()).toHaveAttribute("data-is-spread", "true");
+  });
+
+  test("4. Mobile viewport (390x844 & 932x430) stays 1-page despite remote double progress, splits wide spreads RTL, and persists progress", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    await page.evaluate(async () => {
+      await fetch("/api/volumes/kiri-no-machi%2Fvol-01/progress", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          pageIndex: 0,
+          totalPages: 25,
+          readingMode: "double",
+          spreadOffset: false,
+          cropMargins: false,
+          version: 99,
+        }),
+      });
+    });
+
+    await page.goto("/read/kiri-no-machi/vol-01");
+
+    const root = page.locator(".reader-root");
+    await expect(root).toHaveAttribute("data-reading-mode", "single");
+    await expect(root).toHaveAttribute("data-hud-visible", "false");
+    await expect(root).toHaveAttribute("data-crop-margins", "true");
+    await expect(page.locator(".page-frame")).toHaveCount(1);
+
+    const readerBg = await root.evaluate((el) => getComputedStyle(el).backgroundColor);
+    expect(readerBg).toBe("rgb(0, 0, 0)");
+    const themeColor = await page.locator('meta[name="theme-color"]').getAttribute("content");
+    expect(themeColor).toBe("#000000");
+
+    const firstFrame = page.locator(".page-frame").first();
+    await expect(firstFrame).toBeVisible();
+    await expect
+      .poll(async () =>
+        firstFrame.locator("img.page-image").evaluate((img: HTMLImageElement) => img.naturalWidth),
+      )
+      .toBeGreaterThan(0);
+
+    const frameBox = (await firstFrame.boundingBox())!;
+    expect(frameBox.width).toBeGreaterThanOrEqual(388);
+    expect(frameBox.x).toBeLessThanOrEqual(1);
+
+    const cornerBadge = page.locator('[data-testid="corner-page-badge"]');
+    await expect(cornerBadge).toBeVisible();
+
+    // Rotate to large phone landscape (932x430): MUST still stay 1-Page!
+    await page.setViewportSize({ width: 932, height: 430 });
+    await expect(root).toHaveAttribute("data-reading-mode", "single");
+    await expect(page.locator(".page-frame")).toHaveCount(1);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    const stage = page.locator('[data-testid="reader-stage"]');
+    const box = (await stage.boundingBox())!;
+
+    // Jump to wide spread page 10 (index 9) on portrait phone: renders 10R -> 10L -> 11.
+    await page.mouse.click(box.x + box.width * 0.5, box.y + box.height * 0.5);
+    await page.locator('[data-testid="page-counter"]').click();
+    await page.locator("#jump-page").fill("10");
+    await page.locator("#jump-page").press("Enter");
+    const spreadCanvas = page.locator('[data-testid="spread-canvas"]');
+    await expect(spreadCanvas).toHaveAttribute("data-split-half", "right");
+    await expect(page.locator('[data-testid="page-counter"]')).toHaveText("10R / 25");
+
+    await page.mouse.click(box.x + box.width * 0.15, box.y + box.height * 0.5);
+    await expect(root).toHaveAttribute("data-hud-visible", "false");
+    await expect(spreadCanvas).toHaveAttribute("data-split-half", "left");
+    await expect(cornerBadge).toHaveText("10L / 25");
+
+    const savePage11 = page.waitForResponse(
+      (res) =>
+        res.url().includes("/api/volumes/") &&
+        res.url().endsWith("/progress") &&
+        res.request().method() === "PUT" &&
+        res.status() === 200,
+    );
+    await page.mouse.click(box.x + box.width * 0.15, box.y + box.height * 0.5);
+    await expect(spreadCanvas).toHaveAttribute("data-split-half", "none");
+    await expect(cornerBadge).toHaveText("11 / 25");
+    await savePage11;
+
+    await page.reload();
+    await expect(root).toHaveAttribute("data-hud-visible", "false");
+    await expect(root).toHaveAttribute("data-reading-mode", "single");
+    await expect(cornerBadge).toHaveText("11 / 25");
+  });
+
+  test("5. Offline unit download -> offline reload & tap navigation -> reconnect syncs progress", async ({
+    page,
+    context,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/series/kiri-no-machi");
+
+    await page.evaluate(async () => {
+      await navigator.serviceWorker.ready;
+    });
+    await page.reload();
+    await expect
+      .poll(() => page.evaluate(() => Boolean(navigator.serviceWorker.controller)))
+      .toBe(true);
+
+    // Download Vol. 2 for offline reading from Series Detail.
+    const vol2Card = page.locator('[data-unit-id="kiri-no-machi/vol-02"]');
+    await vol2Card.locator('[data-download-unit="kiri-no-machi/vol-02"]').click();
+    await expect(vol2Card.locator('[data-testid="offline-badge"]')).toBeVisible();
+
+    // Open Vol. 2 and confirm it is backed by local offline storage.
+    await vol2Card.locator("a.volume-link").click();
+    await expect(page).toHaveURL(/\/read\/kiri-no-machi\/vol-02$/);
+    await expect(page.locator(".reader-root")).toHaveAttribute("data-offline-backed", "true");
+    await expect
+      .poll(async () =>
+        page
+          .locator("img.page-image")
+          .first()
+          .evaluate((img: HTMLImageElement) => img.naturalWidth),
+      )
+      .toBeGreaterThan(0);
+
+    const failedContentRequests: string[] = [];
+    page.on("requestfailed", (req) => {
+      if (req.url().includes("/c/")) {
+        failedContentRequests.push(req.url());
+      }
+    });
+
+    await context.setOffline(true);
+
+    // Reload the reader while completely offline (served by SW App Shell + OPFS/Cache packs).
+    await page.reload();
+    await expect(page.locator(".reader-root")).toHaveAttribute("data-offline-backed", "true");
+    const cornerBadge = page.locator('[data-testid="corner-page-badge"]');
+    await expect(cornerBadge).toHaveText("1 / 14");
+    await expect
+      .poll(async () =>
+        page
+          .locator("img.page-image")
+          .first()
+          .evaluate((img: HTMLImageElement) => img.naturalWidth),
+      )
+      .toBeGreaterThan(0);
+
+    // Navigate 3 pages forward purely from offline OPFS/Cache storage.
+    const stage = page.locator('[data-testid="reader-stage"]');
+    const box = (await stage.boundingBox())!;
+    for (const expectedLabel of ["2 / 14", "3 / 14", "4 / 14"]) {
+      await page.mouse.click(box.x + box.width * 0.15, box.y + box.height * 0.5);
+      await expect(cornerBadge).toHaveText(expectedLabel);
+      await expect
+        .poll(async () =>
+          page
+            .locator("img.page-image")
+            .first()
+            .evaluate((img: HTMLImageElement) => img.naturalWidth),
+        )
+        .toBeGreaterThan(0);
+    }
+
+    // Verify debounced offline progress queued into IndexedDB.
+    await expect
+      .poll(async () =>
+        page.evaluate(async () => {
+          const req = indexedDB.open("mangaroom-local", 2);
+          const db = await new Promise<IDBDatabase>((resolve, reject) => {
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+          });
+          const tx = db.transaction("pending_progress", "readonly");
+          const getReq = tx.objectStore("pending_progress").get("kiri-no-machi/vol-02");
+          const row = await new Promise<{ payload?: { pageIndex: number } } | undefined>(
+            (resolve, reject) => {
+              getReq.onsuccess = () => resolve(getReq.result);
+              getReq.onerror = () => reject(getReq.error);
+            },
+          );
+          return row?.payload?.pageIndex ?? -1;
+        }),
+      )
+      .toBe(3);
+
+    expect(failedContentRequests).toEqual([]);
+
+    // Reconnect and verify queued offline progress syncs automatically to D1.
+    const syncResponse = page.waitForResponse(
+      (res) =>
+        res.url().includes("/api/volumes/") &&
+        res.url().endsWith("/progress") &&
+        res.request().method() === "PUT" &&
+        res.status() === 200,
+    );
+    await context.setOffline(false);
+    await syncResponse;
+
+    const serverProgress = await page.evaluate(async () => {
+      const res = await fetch("/api/volumes/kiri-no-machi%2Fvol-02/progress");
+      return res.json() as Promise<{ progress: { pageIndex: number } | null }>;
+    });
+    expect(serverProgress.progress?.pageIndex).toBe(3);
+  });
+
+  test("Series layout and direction hints yield to explicit device settings", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.route("**/c/kiri-no-machi/manifest.json", async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({
+        response,
+        json: { ...(await response.json()), defaultLayout: "webtoon", defaultDirection: "ltr" },
+      });
+    });
+    await page.goto("/read/kiri-no-machi/vol-01");
+    await expect(page.locator(".vertical-strip")).toHaveCSS("gap", "0px");
+    await expect(page.locator('input[type="range"]')).toHaveAttribute("dir", "ltr");
+    await page.evaluate(() =>
+      localStorage.setItem(
+        "mangaroom:device-prefs:v1",
+        JSON.stringify({ readingMode: "single", readingDirection: "rtl" }),
+      ),
+    );
+    await page.reload();
+    await expect(page.locator(".page-frame").first()).toBeVisible();
+    await expect(page.locator('input[type="range"]')).toHaveAttribute("dir", "rtl");
+  });
+
+  test("6. Vertical strip lazy loads, saves progress, restores Webtoon mode and continues", async ({
+    page,
+  }) => {
+    await setProgress(page, "kiri-no-machi/vol-01", 0, 25);
+    await openMobileReader(page, "kiri-no-machi/vol-01");
+    await openSettings(page);
+    await page.getByTestId("layout-vertical").click();
+    const strip = page.locator(".vertical-strip");
+    await expect(strip).toHaveCSS("gap", "8px");
+    await page.getByTestId("toggle-webtoon").check();
+    await expect(strip).toHaveCSS("gap", "0px");
+    await page.getByTestId("close-settings").click();
+    await expect(strip.locator("img").first()).toBeVisible();
+    const later = strip.locator('[data-page-index="17"]');
+    await expect(later.locator("img")).toHaveCount(0);
+    const placeholderHeight = (await later.boundingBox())!.height;
+    expect(placeholderHeight).toBeGreaterThan(200);
+    const saved = page.waitForResponse(
+      (r) =>
+        r.url().endsWith("/progress") &&
+        r.request().method() === "PUT" &&
+        r.request().postDataJSON().pageIndex === 17,
+    );
+    await later.evaluate((el) => el.scrollIntoView({ block: "start" }));
+    await expect(page.getByTestId("corner-page-badge")).toHaveText("18 / 25");
+    await expect(later.locator("img")).toBeVisible();
+    expect((await later.boundingBox())!.height).toBe(placeholderHeight);
+    const response = await saved;
+    expect(response.status()).toBe(200);
+    expect(response.request().postDataJSON().readingMode).toBe("single");
+    await page.reload();
+    await expect(strip).toHaveCSS("gap", "0px");
+    await expect(later).toBeInViewport();
+    await expect(page.getByTestId("corner-page-badge")).toHaveText("18 / 25");
+    await showHud(page);
+    await page.getByTestId("page-counter").click();
+    await page.locator("#jump-page").fill("3");
+    await page.locator("#jump-page").press("Enter");
+    await expect(strip.locator('[data-page-index="2"]')).toBeInViewport();
+    await page.getByTestId("vertical-next-unit-btn").click();
+    await expect(page).toHaveURL(/vol-02$/);
+    await expect(page.getByTestId("corner-page-badge")).toHaveText("1 / 14");
+    await expect(strip.locator('[data-page-index="0"] img')).toBeInViewport();
+  });
+
+  test("7. L-Shape guide, LTR taps, swipe, arrows, scrubber and white theme", async ({ page }) => {
+    await setProgress(page, "akane-signal/ch-01", 0, 8);
+    await openMobileReader(page, "akane-signal/ch-01");
+    await openSettings(page);
+    await page.getByTestId("dir-ltr").click();
+    await page.getByTestId("theme-white").click();
+    await page.getByTestId("tap-preset-l-shape").click();
+    const guide = page.getByTestId("tap-zone-overlay");
+    await expect(guide).toHaveAttribute("data-preset", "l-shape");
+    await expect(guide).toHaveCSS("pointer-events", "none");
+    await expect(guide.locator(".tap-zone-label")).toHaveCount(3);
+    await expect(guide).toBeHidden({ timeout: 2000 });
+    await expect(page.getByTestId("reader-stage")).toHaveCSS(
+      "background-color",
+      "rgb(244, 244, 241)",
+    );
+    await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute("content", "#f4f4f1");
+    const badge = page.getByTestId("corner-page-badge");
+    await page.mouse.click(60, 730);
+    await expect(badge).toHaveText("2 / 8");
+    await page.mouse.click(320, 400);
+    await expect(badge).toHaveText("3 / 8");
+    await page.keyboard.press("ArrowLeft");
+    await expect(badge).toHaveText("2 / 8");
+    await page.mouse.move(300, 400);
+    await page.mouse.down();
+    await page.mouse.move(80, 400, { steps: 6 });
+    await page.mouse.up();
+    await expect(badge).toHaveText("3 / 8");
+    await showHud(page);
+    await expect(page.getByTestId("page-scrubber")).toHaveAttribute("dir", "ltr");
+    await page.getByTestId("reader-back-link").click();
+    await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute("content", "#fafafa");
+  });
+
+  test("8. Quick switch, one-row HUD and chapter picker", async ({ page }) => {
+    await openMobileReader(page, "akane-signal/ch-01");
+    await showHud(page);
+    await expect(page.getByTestId("prev-unit")).toBeDisabled();
+    const centers = await page.locator(".bottom-capsule > *").evaluateAll((nodes) =>
+      nodes.map((el) => {
+        const box = el.getBoundingClientRect();
+        return box.top + box.height / 2;
+      }),
+    );
+    expect(centers).toHaveLength(4);
+    expect(Math.max(...centers) - Math.min(...centers)).toBeLessThan(1);
+    await page.getByTestId("next-unit").click();
+    await expect(page).toHaveURL(/ch-02$/);
+    await expect(page.getByTestId("corner-page-badge")).toHaveText("1 / 8");
+    await showHud(page);
+    await page.getByTestId("prev-unit").click();
+    await expect(page).toHaveURL(/ch-01$/);
+    await expect(page.getByTestId("corner-page-badge")).toHaveText("1 / 8");
+    await showHud(page);
+    await page.getByTestId("open-chapter-drawer").click();
+    const picker = page.getByTestId("chapter-drawer");
+    await expect(picker.locator('[aria-current="true"]')).toHaveAttribute(
+      "data-drawer-unit",
+      "ch-01",
+    );
+    await picker.locator('[data-drawer-unit="ch-02-5"]').click();
+    await expect(picker).toBeHidden();
+    await expect(page).toHaveURL(/ch-02-5$/);
+    await expect(page.getByTestId("corner-page-badge")).toHaveText("1 / 6");
+    await showHud(page);
+    await expect(page.getByTestId("next-unit")).toBeDisabled();
+  });
+
+  test("9. Shelf search, unread badges, filter pills, sort and mobile resume", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await setProgress(page, "akane-signal/ch-01", 7, 8);
+    await setProgress(page, "akane-signal/ch-02", 0, 8);
+    await setProgress(page, "akane-signal/ch-02-5", 0, 6);
+    await setProgress(page, "kiri-no-machi/vol-01", 24, 25);
+    await setProgress(page, "kiri-no-machi/vol-02", 13, 14);
+    await page.goto("/");
+    const cards = page.locator(".series-card");
+    await expect(cards).toHaveCount(3);
+    await expect(cards.first().getByTestId("unread-badge")).toContainText("2");
+    await expect(cards.nth(1).getByTestId("unread-badge")).toHaveCount(0);
+    await page.getByTestId("shelf-sort").selectOption("recent");
+    await expect(cards.first()).toHaveAttribute("data-series-slug", "kiri-no-machi");
+    await page.getByTestId("shelf-sort").selectOption("unread");
+    await expect(cards.first()).toHaveAttribute("data-series-slug", "akane-signal");
+    await page.getByTestId("shelf-search").fill("SIGNAL");
+    await expect(cards).toHaveCount(1);
+    await cards.locator("a").click();
+    const rows = page.locator(".chapter-row");
+    await expect(rows.first()).toContainText("✓ Read");
+    await page.getByTestId("unit-sort").click();
+    await expect(rows.first()).toContainText("Ch. 2.5");
+    await page.getByRole("button", { name: "Unread", exact: true }).click();
+    await expect(rows).toHaveCount(2);
+    await page.getByTestId("unit-sort").click();
+    await expect(rows.first()).toHaveAttribute("data-unit-id", "akane-signal/ch-02");
+    await rows.first().locator("[data-download-unit]").click();
+    await expect(rows.first().getByTestId("offline-badge")).toBeVisible();
+    await page.getByRole("button", { name: "Offline", exact: true }).click();
+    await expect(rows).toHaveCount(1);
+    await expect(rows.first()).toHaveAttribute("data-unit-id", "akane-signal/ch-02");
+    await page.getByRole("button", { name: "All", exact: true }).click();
+    await expect(rows).toHaveCount(3);
+    const fab = page.getByTestId("series-primary-cta");
+    await expect(fab).toHaveText("Resume");
+    await expect(fab).toBeInViewport();
+    await expect(fab).toHaveCSS("position", "fixed");
+  });
+
+  test("10. Screen lock follows visibility, the preference and reader lifetime", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      const log = (entry: string) => {
+        document.documentElement.dataset.locks =
+          (document.documentElement.dataset.locks ?? "") + entry;
+      };
+      Object.defineProperty(navigator, "wakeLock", {
+        value: {
+          request: async (kind: string) => {
+            log(kind);
+            return { release: async () => log("-") };
+          },
+        },
+      });
+    });
+    await openMobileReader(page, "akane-signal/ch-01");
+    const root = page.locator("html");
+    await expect(root).toHaveAttribute("data-locks", "screen");
+    for (const hidden of [true, false]) {
+      await page.evaluate((hidden) => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+        document.dispatchEvent(new Event("visibilitychange"));
+      }, hidden);
+    }
+    await expect(root).toHaveAttribute("data-locks", "screen-screen");
+    await openSettings(page);
+    await page.getByTestId("toggle-wake-lock").uncheck();
+    await expect(root).toHaveAttribute("data-locks", "screen-screen-");
+    await page.getByTestId("toggle-wake-lock").check();
+    await page.getByTestId("close-settings").click();
+    await page.getByTestId("reader-back-link").click();
+    await expect(root).toHaveAttribute("data-locks", "screen-screen-screen-");
+  });
+
+  test("11. LTR persists across rotation, including split halves and double-page order", async ({
+    page,
+  }) => {
+    await setProgress(page, "kiri-no-machi/vol-01", 9, 25);
+    await openMobileReader(page, "kiri-no-machi/vol-01");
+    await openSettings(page);
+    await page.getByTestId("dir-ltr").click();
+    await page.getByTestId("theme-dark").click();
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("settings-sheet")).toBeHidden();
+    await expect(page.getByTestId("spread-canvas")).toHaveAttribute("data-split-half", "left");
+    await page.keyboard.press("ArrowRight");
+    await expect(page.getByTestId("corner-page-badge")).toHaveText("10R / 25");
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.keyboard.press("Home");
+    await expect(page.locator(".page-frame")).toHaveCount(2);
+    await expect(page.locator(".page-frame").first()).toHaveAttribute("data-page-index", "0");
+    await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute("content", "#181a1f");
+  });
+
+  test("app theme follows the system, persists overrides and restores chrome after reading", async ({
+    page,
+  }) => {
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.goto("/");
+    const theme = page.getByTestId("theme-toggle");
+    const check = async (mode: "light" | "dark") => {
+      await expect(page.locator("html")).toHaveAttribute("data-theme", mode);
+      await expect(page.locator("body")).toHaveCSS(
+        "background-color",
+        mode === "light" ? "rgb(250, 250, 250)" : "rgb(11, 11, 11)",
+      );
+      await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute(
+        "content",
+        mode === "light" ? "#fafafa" : "#0b0b0b",
+      );
+    };
+    await check("dark");
+    await theme.click();
+    await check("light");
+    await page.reload();
+    await check("light");
+    await theme.click();
+    await page.emulateMedia({ colorScheme: "light" });
+    await check("dark");
+    await page.reload();
+    await check("dark");
+    await theme.click();
+    await check("light");
+    await openMobileReader(page, "akane-signal/ch-01");
+    await page.emulateMedia({ colorScheme: "dark" });
+    await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute("content", "#000000");
+    await showHud(page);
+    await page.getByTestId("reader-back-link").click();
+    await check("dark");
+  });
+
+  test("Mixed shelf counts, filtered sections, picker and cross-kind navigation", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    const card = page.locator('[data-series-slug="late-edition"]');
+    await expect(card).toContainText("1 Vol · 1 Ch");
+    await page.getByTestId("language-toggle").click();
+    await expect(card).toContainText("1 卷 · 1 话");
+    await card.locator(".series-link").click();
+    const headings = page.locator(".units-section h3");
+    await expect(headings).toHaveText(["卷", "话"]);
+    await page.getByTestId("language-toggle").click();
+    await expect(headings).toHaveText(["Volumes", "Chapters"]);
+    await page.locator(".chapter-row [data-download-unit]").click();
+    await expect(page.locator(".chapter-row [data-remove-unit]")).toBeVisible();
+    await page.getByRole("button", { name: "Offline", exact: true }).click();
+    await expect(headings).toHaveText(["Chapters"]);
+    await page.getByRole("button", { name: "All", exact: true }).click();
+    await page.locator(".volume-grid .volume-link").click();
+    await expect(page.locator("img.page-image").first()).toBeVisible();
+    await showHud(page);
+    await page.getByRole("button", { name: "Next chapter" }).click();
+    await expect(page).toHaveURL(/ch-01-5$/);
+    await expect(page.locator("img.page-image").first()).toBeVisible();
+    await showHud(page);
+    await page.getByRole("button", { name: "Previous volume" }).click();
+    await expect(page).toHaveURL(/vol-12$/);
+    await expect(page.locator("img.page-image").first()).toBeVisible();
+    await showHud(page);
+    await page.getByTestId("open-chapter-drawer").click();
+    await expect(page.getByTestId("chapter-drawer").locator("h3")).toHaveText([
+      "Volumes",
+      "Chapters",
+    ]);
+  });
+
+  test("language updates shelf, detail and settings in place and survives reload", async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    const language = page.getByTestId("language-toggle");
+    await expect(page.locator("h1")).toHaveText("Library");
+    await language.click();
+    await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+    await expect(page.locator("h1")).toHaveText("书架");
+    await page.reload();
+    await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
+    await expect(page.getByTestId("shelf-search")).toHaveAttribute("placeholder", "搜索书名或作者");
+    await page.locator('[data-series-slug="akane-signal"] .series-link').click();
+    await expect(page.locator("#units-heading")).toHaveText("章节");
+    await language.click();
+    await expect(page.locator("#units-heading")).toHaveText("Chapters");
+    await language.click();
+    await expect(page.getByTestId("unit-sort")).toContainText("正序");
+    await page.getByTestId("series-primary-cta").click();
+    await expect(page.locator("img.page-image").first()).toBeVisible();
+    await openSettings(page);
+    const headings = page.getByTestId("settings-sheet").locator("h3");
+    await expect(headings).toHaveText(["排版", "操作", "显示"]);
+    await page.getByTestId("reader-language").click();
+    await expect(headings).toHaveText(["Layout", "Controls", "Display"]);
+    await expect(page.locator("html")).toHaveAttribute("lang", "en");
+    await page.reload();
+    await expect(page.locator("img.page-image").first()).toBeVisible();
+    await openSettings(page);
+    await expect(headings).toHaveText(["Layout", "Controls", "Display"]);
+  });
+});

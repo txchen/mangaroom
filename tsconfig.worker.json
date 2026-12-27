@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "allowImportingTsExtensions": true,
+    "strict": true,
+    "noEmit": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "verbatimModuleSyntax": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "erasableSyntaxOnly": true,
+    "lib": ["ES2023"],
+    "types": [],
+    "skipLibCheck": true
+  },
+  "include": [
+    ".cloudflare/types/index.d.ts",
+    "worker/**/*.ts",
+    "shared/**/*.ts",
+    "test/worker.test.ts"
+  ]
+}
