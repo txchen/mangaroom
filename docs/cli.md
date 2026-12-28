@@ -117,7 +117,9 @@ npx mangaroom publish ./books/harbor --slug harbor --title Harbor --dry-run
 npx mangaroom publish ./books/harbor --slug harbor --title Harbor --remote
 ```
 
-Sign in at your configured hostname. Check the shelf, open a unit and save it offline. After upgrading the npm dependency, run `doctor` and `deploy --migrate` again. App deployment is independent of book publication.
+Sign in at your configured hostname. Check the shelf, open a unit and save it offline. App deployment is independent of book publication.
+
+**Upgrading from 0.1.x:** Update the npm dependency, run `npx mangaroom doctor`, then `npx mangaroom deploy --migrate` to apply `0003_favorites.sql` and `0004_progress_resets.sql` before the new Worker starts.
 
 ## Command conventions
 
@@ -153,7 +155,7 @@ npx mangaroom deploy --dry-run
 npx mangaroom deploy --migrate
 ```
 
-Build Cloudflare deployment output from the installed app and instance configuration. `--migrate` applies `0001_init.sql` to remote D1 before `cf deploy --prebuilt`. It is safe to reapply to a fully initialized database. `_mangaroom_migrations` records the file once. Without `--migrate`, the CLI deploys only the app. `--dry-run` skips both D1 writes and deployment. Neither mode publishes books.
+Build Cloudflare deployment output from the installed app and instance configuration. `--migrate` applies all shipped SQL migrations in filename order to remote D1 before `cf deploy --prebuilt`. It is safe to reapply to a fully initialized database. `_mangaroom_migrations` records each file once. Without `--migrate`, the CLI deploys only the app. `--dry-run` skips both D1 writes and deployment. Neither mode publishes books.
 
 ### `publish [source] [options]`
 
@@ -165,7 +167,11 @@ npx mangaroom publish './books/Vol. 12.cbz' --slug harbor --append --remote
 npx mangaroom publish ./corrections --slug harbor --replace-unit vol-12 --remote
 ```
 
-A fresh publish rebuilds the staged series. It writes `library/<slug>.json`, assets under `.work/publish/c/<slug>/` and `.work/seed-<slug>.sql`. Remote mode also syncs the prefix and upserts the D1 catalog. Use explicit removal for obsolete database rows. Keep the original source if you need to rebuild. Remote asset deployment and D1 writes are separate operations, not one transaction.
+A fresh publish rebuilds the staged series. It writes `library/<slug>.json`, assets under `.work/publish/c/<slug>/` and `.work/seed-<slug>.sql`. Remote mode also syncs the prefix and upserts the D1 catalog. Keep the original source if you need to rebuild.
+
+- Keep the source and `<out>/<slug>/` separate: neither may equal or contain the other, even through symlinks. A rebuild replaces that directory. Keep the seed file outside both trees.
+- A fresh `--remote` publish (including `--remote --dry-run`) refuses to omit slugs in the local library entry or previous staged manifest. Restore missing input, or use `publish --slug harbor --remove-units ch-01,ch-02 --remote` against the current baseline first. This explicitly deletes those units and their progress. If every unit is being replaced, append the new units together with the removals instead.
+- The check uses local records, not a D1 inventory. Restore the current library and stage before rebuilding an existing series from another machine.
 
 | Option | Behavior |
 | --- | --- |
@@ -182,14 +188,26 @@ A fresh publish rebuilds the staged series. It writes `library/<slug>.json`, ass
 | `--pack-mb <MiB>` | Positive roll-over target, at most 24. Pages stay whole. |
 | `--concurrency <n>` | Parallel image jobs per unit. Default is CPU count capped at six. Lower it for large scans. |
 | `--lookup bangumi`, `--query <title>`, `--bangumi-id <id>` | Search Bangumi or supply a known subject ID while publishing. Review candidates with `--dry-run`. |
-| `--append` | Pack only new units. Existing packs stay immutable. Remote append uses a prefix overlay. |
+| `--append` | Skip existing slugs and source fingerprints. A duplicate-only batch is rejected. Existing packs stay immutable. Remote append uses a prefix overlay. |
 | `--replace-unit <slug>` | Replace a matching source unit, preserving its ID and order. Do not combine with append or removal. |
 | `--remove-units <slug1,slug2>` | Remove named units and their progress when applied to D1. Can accompany an appended batch. Refuses unknown units or an empty result. |
 | `--base-manifest <file>` | Use an explicit incremental baseline instead of the staged manifest. Keep retained files beside it for remote replacement or pruning. |
 | `--out <dir>`, `--seed <file>` | Override the staged content root and generated SQL file. The root receives a `<slug>/` subdirectory. |
-| `--dry-run` | Inspect input and print the plan without writing content. Optional metadata lookups can still use the network. |
+| `--dry-run` | Validate paths and unit selection, then print additions and removals without converting images or deploying. Optional metadata lookups can still use the network. |
 | `--remote` | Deploy assets with `cfbox` and write remote D1. A mismatched staged pack list stops incremental publication. |
 | `--local` | Seed local D1 from an engine checkout. `--publish` is also accepted for local seeding. Do not combine `--local` and `--remote`. |
+
+#### If assets sync but D1 fails
+
+Asset sync and D1 writes are separate operations. After cfbox succeeds, the local stage and library entry reflect the new assets. If D1 fails during `publish` or `sync-meta`, **do not republish or edit the ledger**. Keep the reported stage, seed SQL and recovery directory. An append stage contains only the overlay; the normal output directory retains the earlier packs.
+
+Fix the reported D1 problem, then run **each printed command in order** from the same instance. For example, with the actual database ID and recovery path from the error:
+
+```sh
+npx cf d1 query "$DATABASE_ID" --batch @.work/publish-ABC123/batch-1.json
+```
+
+These batches replay the seed without uploading assets. They are idempotent, even if some statements already succeeded. For a missing series during metadata sync, restore its catalog row first. Verify the shelf and unit list before resuming publication or deleting the temporary recovery directory.
 
 #### Image presets
 
@@ -292,4 +310,4 @@ Each unit becomes `<slug>-<unitSlug>.cbz` with numbered images and `ComicInfo.xm
 npx mangaroom remove harbor --remote
 ```
 
-This removes the **whole series**. Without flags it deletes the local library entry, standard staged directory and default seed file. `--remote` first removes the assets prefix and D1 series. Foreign keys delete units and reading progress. `--local` also deletes the local D1 series in an engine checkout. There is no dry run or undo. Back up first. For only a few chapters, use `publish --remove-units` instead.
+This removes the **whole series**. Without flags it deletes the local library entry, standard staged directory and default seed file. `--remote` first removes the assets prefix and D1 series. Foreign keys cascade to all units, reading progress, progress reset revisions and favorites for every reader. `--local` also deletes the local D1 series in an engine checkout. There is no dry run or undo. Back up first. For only a few chapters, use `publish --remove-units` instead.

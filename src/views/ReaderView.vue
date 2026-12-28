@@ -7,34 +7,35 @@ import {
   findSlotIndexForPage,
   formatSlotLabel,
   getVisualPages,
-  toSyncReadingMode,
   planSpreads,
   resolveReadingMode,
   supportsDoublePageViewport,
 } from "../../shared/spread-planner.ts";
 import type {
+  CropMode,
+  SpreadSlot,
   TapZonePreset,
   ResolvedReadingMode,
-  SeriesManifest,
   SeriesUnitEntry,
-  SplitHalf,
 } from "../../shared/types.ts";
+import type { Insets } from "../lib/crop.ts";
+import ManualCropDialog from "../components/ManualCropDialog.vue";
+import { pagerWindow, turnDuration, type Turn } from "../lib/pager.ts";
 import VerticalReader from "../components/VerticalReader.vue";
 import ReaderSettingsDialog from "../components/ReaderSettingsDialog.vue";
 import TapZoneOverlay from "../components/TapZoneOverlay.vue";
 import UnitPickerDialog from "../components/UnitPickerDialog.vue";
 import PageFrame from "../components/PageFrame.vue";
-import { fetchSeriesManifest, fetchVolumeProgress } from "../lib/api.ts";
-import { hydrateBookProgress, loadDevicePrefs, saveDevicePrefs } from "../lib/device-prefs.ts";
+import {
+  defaultTapZonePreset,
+  loadDevicePrefs,
+  saveDevicePrefs,
+  loadSeriesCrop,
+  saveSeriesCrop,
+} from "../lib/device-prefs.ts";
 import { attachStageGestures, type TransformState } from "../lib/gestures.ts";
 import { SeriesPageLoader } from "../lib/page-loader.ts";
-import { saveProgressWithSync } from "../lib/progress-sync.ts";
-import {
-  getLocalProgress,
-  getOfflineSeriesManifest,
-  getOfflineUnit,
-  saveLocalProgress,
-} from "../lib/storage.ts";
+import { useReaderSession } from "../lib/reader-session.ts";
 
 const { t } = useI18n();
 
@@ -44,20 +45,69 @@ const props = defineProps<{
 }>();
 
 const router = useRouter();
-const volumeId = computed(() => `${props.series}/${props.vol}`);
+const session = useReaderSession(props, {
+  ready(data, offline) {
+    if (loader) loader.setOfflineBacked(offline);
+    else
+      loader = new SeriesPageLoader(data, offline, (idx) => {
+        delete pageUrls.value[idx];
+      });
+    landing.value = null;
+  },
+  resume: (page) => vertical.value?.scrollToPage(page),
+  toast: showUnitToast,
+  turning: () => !!finishTurn,
+  lastSlot: (): SpreadSlot | undefined => slots.value.at(-1),
+  position: () => ({
+    mode: readingMode.value,
+    cropMargins: cropMargins.value,
+    pairEnd: currentSlot.value?.pages[1],
+  }),
+});
+const {
+  volumeId,
+  manifest,
+  loading,
+  loadError,
+  isOfflineBacked,
+  spreadOffset,
+  currentPageIndex,
+  currentSplitHalf,
+  adjacentOffsets,
+  currentUnit,
+  prevUnit,
+  nextUnit,
+  scheduleProgressSave,
+} = session;
 
 const prefs = reactive(loadDevicePrefs());
-const {
-  fitMode,
-  cropMargins,
-  splitSpreads,
-  showCornerPage,
-  tapZonePreset,
-  readerTheme,
-  showTransitionCard,
-  keepScreenOn,
-} = toRefs(prefs);
-const manifest = ref<SeriesManifest | null>(null);
+const { fitMode, splitSpreads, showCornerPage, readerTheme, showTransitionCard, keepScreenOn } =
+  toRefs(prefs);
+const crop = ref(loadSeriesCrop(props.series, prefs.cropMode));
+const cropMargins = computed(() => crop.value.cropMode !== "off");
+const editingCrop = ref(false);
+
+function applyCrop(mode: CropMode, insets = crop.value.manualInsets) {
+  if (mode !== "off") crop.value.lastMode = mode;
+  else if (crop.value.cropMode !== "off") crop.value.lastMode = crop.value.cropMode;
+  crop.value.cropMode = mode;
+  crop.value.manualInsets = insets;
+  saveSeriesCrop(props.series, crop.value);
+  scheduleProgressSave();
+}
+
+async function selectCrop(mode: CropMode) {
+  if (mode !== "manual") return applyCrop(mode);
+  await settings.value?.close();
+  dismissOverlays();
+  editingCrop.value = true;
+}
+
+function finishCrop(insets: Insets) {
+  applyCrop("manual", insets);
+  editingCrop.value = false;
+}
+
 const readingMode = computed({
   get() {
     const layout = manifest.value?.defaultLayout;
@@ -65,6 +115,7 @@ const readingMode = computed({
   },
   set(value) {
     prefs.readingMode = value;
+    scheduleProgressSave();
   },
 });
 const webtoonMode = computed({
@@ -83,17 +134,6 @@ const background = computed(() => readerColors[readerTheme.value]);
 const isVertical = computed(() => readingMode.value === "vertical");
 const card = ref<"prev" | "next" | null>(null);
 const guideVisible = ref(false);
-let guideTimer: number | undefined;
-
-const loading = ref(true);
-const loadError = ref<"openError" | "missingUnit" | null>(null);
-const isOfflineBacked = ref(false);
-
-const spreadOffset = ref(false);
-const currentPageIndex = ref(0);
-const currentSplitHalf = ref<SplitHalf | null>(null);
-const progressVersion = ref(0);
-const userEmail = ref("reader");
 
 const hudVisible = ref(false);
 const dialogOpen = ref(false);
@@ -109,8 +149,8 @@ const fullscreenSupported = typeof document !== "undefined" && Boolean(document.
 const wakeLockSupported = Boolean(navigator.wakeLock?.request);
 const visible = ref(!document.hidden);
 function updateVisibility() {
-  visible.value = !document.hidden;
-  if (document.hidden) flushProgress();
+  visible.value = !document.hidden && document.visibilityState !== "hidden";
+  if (!visible.value) finishAndFlush();
 }
 
 watch(
@@ -136,8 +176,11 @@ const jumpInputEl = ref<HTMLInputElement | null>(null);
 
 const stageWidth = ref(typeof window !== "undefined" ? window.innerWidth : 1024);
 const stageHeight = ref(typeof window !== "undefined" ? window.innerHeight : 768);
+const tapZonePreset = computed(() => prefs.tapZonePreset ?? defaultTapZonePreset(stageWidth.value));
 const transform = ref<TransformState>({ scale: 1, tx: 0, ty: 0, isDragging: false });
-const isSnapAnimating = ref(false);
+const track = ref<HTMLElement | null>(null);
+let finishTurn: (() => void) | undefined;
+let lastTurn = -Infinity;
 
 // Keyed by series-wide PageEntry.index so pages remain cached across unit switches.
 const pageUrls = ref<Record<number, string>>({});
@@ -146,34 +189,8 @@ const pageErrors = ref<Record<number, string>>({});
 let loader: SeriesPageLoader | null = null;
 let resizeObserver: ResizeObserver | null = null;
 let gestureHandle: ReturnType<typeof attachStageGestures> | null = null;
-let saveTimer: number | undefined;
-let pendingSave: (() => void) | undefined;
 let pageRequest = 0;
-let snapTimer: number | null = null;
 let toastTimer: number | null = null;
-let generation = 0;
-let pendingTransition: { position: "start" | "end"; targetSlug: string } | null = null;
-
-const currentUnitIndex = computed(() => {
-  if (!manifest.value) return -1;
-  return manifest.value.units.findIndex((u) => u.slug === props.vol);
-});
-
-const currentUnit = computed<SeriesUnitEntry | null>(() => {
-  if (!manifest.value || currentUnitIndex.value < 0) return null;
-  return manifest.value.units[currentUnitIndex.value] ?? null;
-});
-
-const prevUnit = computed<SeriesUnitEntry | null>(() => {
-  if (!manifest.value || currentUnitIndex.value <= 0) return null;
-  return manifest.value.units[currentUnitIndex.value - 1] ?? null;
-});
-
-const nextUnit = computed<SeriesUnitEntry | null>(() => {
-  if (!manifest.value || currentUnitIndex.value < 0) return null;
-  return manifest.value.units[currentUnitIndex.value + 1] ?? null;
-});
-
 const unitPages = computed(() => {
   if (!manifest.value || !currentUnit.value) return [];
   return manifest.value.pages.slice(
@@ -218,6 +235,69 @@ const visualPageIndices = computed(() =>
   currentSlot.value ? getVisualPages(currentSlot.value, readingDirection.value) : [],
 );
 
+function edgeSlot(unit: SeriesUnitEntry, edge: Turn) {
+  const pages = manifest.value!.pages.slice(unit.startPage, unit.startPage + unit.pageCount);
+  const planned = planSpreads(
+    pages,
+    resolvedMode.value,
+    adjacentOffsets.value[unit.slug] ?? false,
+    shouldSplitSpreads.value,
+    readingDirection.value,
+  );
+  return edge === "prev" ? planned.at(-1) : planned[0];
+}
+
+interface Tile {
+  key: string;
+  step: number;
+  x: number;
+  unit: SeriesUnitEntry;
+  card: Turn | null;
+  slot?: SpreadSlot;
+  pages: number[];
+}
+
+const landing = ref<Tile | null>(null);
+const tiles = computed(() => {
+  if (landing.value) return [landing.value];
+  const unit = currentUnit.value;
+  if (!unit || !currentSlot.value || isVertical.value) return [];
+  const result: Tile[] = [];
+  for (const item of pagerWindow(
+    currentSlotIndex.value,
+    slots.value.length,
+    card.value,
+    readingDirection.value,
+    stageWidth.value,
+    showTransitionCard.value,
+  )) {
+    const target =
+      item.edge === "next" ? nextUnit.value : item.edge === "prev" ? prevUnit.value : unit;
+    if (!target) continue;
+    const slot = item.card
+      ? undefined
+      : item.edge
+        ? edgeSlot(target, item.edge)
+        : slots.value[item.position];
+    result.push({
+      key: item.card
+        ? "card-" + item.card
+        : target.slug + ":" + slot?.pages.join(",") + ":" + slot?.splitHalf,
+      step: item.step,
+      x: item.x,
+      unit: target,
+      card: item.card,
+      slot,
+      pages: slot ? getVisualPages(slot, readingDirection.value) : [],
+    });
+  }
+  return result;
+});
+
+const windowPages = computed(() => [
+  ...new Set(tiles.value.flatMap((tile) => tile.pages.map((i) => tile.unit.startPage + i))),
+]);
+
 const slotLabel = computed(() =>
   preview.value !== null
     ? `${preview.value + 1} / ${unitPageCount.value}`
@@ -241,18 +321,15 @@ const compactTitle = computed(() => {
   return `${manifest.value.title} · ${unitShort}`;
 });
 
-const canPrev = computed(
-  () => !!card.value || currentSlotIndex.value > 0 || prevUnit.value !== null,
-);
-const canNext = computed(
-  () => !!card.value || currentSlotIndex.value < slots.value.length - 1 || nextUnit.value !== null,
+const zoomStyle = computed(() =>
+  transform.value.scale > 1.02
+    ? {
+        transform: `translate3d(${transform.value.tx}px, ${transform.value.ty}px, 0) scale(${transform.value.scale})`,
+      }
+    : {},
 );
 
-const slotColumns = computed<1 | 2>(() => (visualPageIndices.value.length === 2 ? 2 : 1));
-
-const transformStyle = computed(() => ({
-  transform: `translate3d(${transform.value.tx}px, ${transform.value.ty}px, 0) scale(${transform.value.scale})`,
-}));
+const trackTransform = (dx: number) => `translate3d(${dx}px, 0, 0)`;
 
 function showUnitToast(message: string) {
   if (dialogOpen.value || hudVisible.value || !message) return;
@@ -278,9 +355,6 @@ function showUnitToast(message: string) {
     }
   }
 
-  if (toastTimer !== null) {
-    window.clearTimeout(toastTimer);
-  }
   scheduleToastAutoHide();
 }
 
@@ -321,16 +395,50 @@ function openDialog(kind: "settings" | "picker") {
   else picker.value?.open();
 }
 
-async function selectPreset(preset: TapZonePreset) {
-  if (preset === tapZonePreset.value) return;
-  tapZonePreset.value = preset;
-  await settings.value?.close();
+const guideKey = "mangaroom:tap-guide-seen:v1";
+let checkedGuide = false;
+
+function dismissGuide() {
+  guideVisible.value = false;
+}
+
+function offerGuide() {
+  if (checkedGuide || loading.value || dialogOpen.value || hudVisible.value || card.value) return;
+  const images = stageEl.value?.querySelectorAll<HTMLImageElement>(
+    isVertical.value
+      ? `.vertical-page-item[data-page-index="${currentPageIndex.value}"] img`
+      : ".pager-slot:not([inert]) img",
+  );
+  if (!images?.length || !Array.from(images).every((img) => img.complete && img.naturalWidth))
+    return;
+  if (!isVertical.value && images.length !== visualPageIndices.value.length) return;
+  checkedGuide = true;
+  try {
+    if (localStorage.getItem(guideKey)) return;
+  } catch {
+    // Offer the hint once per reader session without storage.
+  }
+  void showGuide();
+}
+
+async function showGuide() {
+  if (dialogOpen.value) await settings.value?.close();
   dismissOverlays();
-  window.clearTimeout(guideTimer);
+  hideUnitToast();
   guideVisible.value = true;
-  guideTimer = window.setTimeout(() => {
-    guideVisible.value = false;
-  }, 1100);
+  checkedGuide = true;
+  try {
+    localStorage.setItem(guideKey, "1");
+  } catch {
+    // Storage may be unavailable.
+  }
+}
+
+function selectPreset(preset: TapZonePreset) {
+  const changed = preset !== tapZonePreset.value;
+  prefs.tapZonePreset = preset;
+  if (!changed) return;
+  void showGuide();
 }
 
 function dismissOverlays() {
@@ -338,35 +446,12 @@ function dismissOverlays() {
   jumpOpen.value = false;
 }
 
-function flushProgress() {
-  window.clearTimeout(saveTimer);
-  pendingSave?.();
-  pendingSave = undefined;
+function finishAndFlush() {
+  finishTurn?.();
+  session.flush();
 }
 
-function scheduleProgressSave() {
-  if (!currentUnit.value || loading.value) return;
-  const target = volumeId.value;
-  const user = userEmail.value;
-  const totalPages = currentUnit.value.pageCount;
-  // A final pair counts as read even when there is no following unit.
-  const pairEnd = currentSlot.value?.pages[1];
-  const input = {
-    pageIndex: pairEnd === totalPages - 1 ? pairEnd : currentPageIndex.value,
-    totalPages,
-    readingMode: toSyncReadingMode(readingMode.value),
-    spreadOffset: spreadOffset.value,
-    cropMargins: cropMargins.value,
-    version: progressVersion.value + 1,
-  };
-  pendingSave = () => {
-    progressVersion.value = input.version;
-    void saveProgressWithSync(target, user, input);
-  };
-  window.clearTimeout(saveTimer);
-  saveTimer = window.setTimeout(flushProgress, 180);
-}
-
+watch([resolvedMode, () => stageWidth.value > stageHeight.value], () => gestureHandle?.resetZoom());
 watch(prefs, saveDevicePrefs);
 watch([readingMode, splitSpreads, readingDirection, fitMode, showTransitionCard], () => {
   card.value = null;
@@ -395,47 +480,73 @@ function switchUnit(slug: string, position: "start" | "end" | "resume" = "start"
   dismissOverlays();
   card.value = null;
   gestureHandle?.resetZoom();
-  flushProgress();
-  pendingTransition = position === "resume" ? null : { position, targetSlug: slug };
-  void router.replace(`/read/${props.series}/${slug}`);
+  session.switchTo(slug, position);
 }
 
-function turn(direction: "next" | "prev") {
-  if (loading.value || !currentUnit.value) return;
-  dismissOverlays();
-  const forward = direction === "next";
-  if (isVertical.value) {
-    vertical.value?.scrollScreen(forward ? 1 : -1);
-    return;
-  }
-
-  if (card.value && card.value !== direction) {
-    card.value = null;
-    return;
-  }
-  const index = currentSlotIndex.value + (forward ? 1 : -1);
-  const slot = slots.value[index];
-  if (!card.value && slot) {
-    isSnapAnimating.value = false;
-    currentPageIndex.value = slot.pages[0];
-    currentSplitHalf.value = slot.splitHalf ?? null;
-    gestureHandle?.resetZoom();
-    scheduleProgressSave();
-    return;
-  }
-
-  const target = forward ? nextUnit.value : prevUnit.value;
-  if (!target) {
-    if (forward) scheduleProgressSave();
-    return;
-  }
-  if (showTransitionCard.value && !card.value) {
+function commitTile(tile: Tile) {
+  if (tile.card) {
     hideUnitToast();
-    card.value = direction;
-    scheduleProgressSave();
+    card.value = tile.card;
+  } else if (tile.unit.slug !== props.vol) {
+    landing.value = { ...tile, x: 0, step: 0 };
+    switchUnit(tile.unit.slug, tile.step > 0 ? "start" : "end");
+    return;
+  } else if (tile.slot) {
+    card.value = null;
+    currentPageIndex.value = tile.slot.pages[0];
+    currentSplitHalf.value = tile.slot.splitHalf ?? null;
+  }
+  gestureHandle?.resetZoom();
+  scheduleProgressSave();
+}
+
+function turn(direction: Turn | null, drag?: number) {
+  finishTurn?.();
+  if (loading.value || landing.value || !currentUnit.value) return;
+  dismissOverlays();
+  if (isVertical.value) {
+    vertical.value?.scrollScreen(direction === "next" ? 1 : -1);
     return;
   }
-  switchUnit(target.slug, forward ? "start" : "end");
+  const target = direction
+    ? tiles.value.find((tile) => tile.step === (direction === "next" ? 1 : -1))
+    : undefined;
+  if (!target && !drag) {
+    if (direction === "next") scheduleProgressSave();
+    return;
+  }
+
+  const now = performance.now();
+  const duration = turnDuration(
+    drag !== undefined,
+    now - lastTurn < 240,
+    window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches,
+  );
+  lastTurn = now;
+  const from = drag ?? 0;
+  const to = target ? -target.x : 0;
+  if (!duration || !track.value?.animate || from === to) {
+    if (target) commitTile(target);
+    return;
+  }
+
+  const animation = track.value.animate(
+    [{ transform: trackTransform(from) }, { transform: trackTransform(to) }],
+    {
+      duration,
+      easing: drag === undefined ? "ease-out" : "cubic-bezier(0.22, 1, 0.36, 1)",
+      fill: "forwards",
+    },
+  );
+  // Cancel the filled transform in the same frame that re-centers the keyed slots.
+  const finish = () => {
+    if (finishTurn !== finish) return;
+    finishTurn = undefined;
+    animation.cancel();
+    if (target) commitTile(target);
+  };
+  finishTurn = finish;
+  animation.onfinish = finish;
 }
 
 function toggleReadingMode() {
@@ -497,18 +608,22 @@ function toSeriesPageIndex(localIndex: number): number {
   return (currentUnit.value?.startPage ?? 0) + localIndex;
 }
 
-async function loadPages(localIndices: number[]) {
+async function loadPages(indices: number[]) {
   const source = loader;
   if (!source || loading.value || !currentUnit.value) return;
+  if (!navigator.onLine) {
+    const unit = currentUnit.value;
+    indices = indices.filter((i) => i >= unit.startPage && i < unit.startPage + unit.pageCount);
+  }
   const request = ++pageRequest;
-  const indices = localIndices.map(toSeriesPageIndex);
   source.setWindow(indices, !isVertical.value);
   const current = toSeriesPageIndex(currentPageIndex.value);
+  const priority = isVertical.value ? [current] : visualPageIndices.value.map(toSeriesPageIndex);
   if (isVertical.value) indices.sort((a, b) => Math.abs(a - current) - Math.abs(b - current));
   await Promise.all(
     indices.map(async (idx) => {
       try {
-        const loaded = await source.loadPage(idx, isVertical.value && idx !== current);
+        const loaded = await source.loadPage(idx, !priority.includes(idx));
         if (request !== pageRequest) return;
         pageUrls.value[idx] = loaded.url;
         delete pageErrors.value[idx];
@@ -521,110 +636,33 @@ async function loadPages(localIndices: number[]) {
 }
 
 async function initializeUnit() {
-  flushProgress();
+  editingCrop.value = false;
   preview.value = null;
   pageRequest++;
-  const id = ++generation;
-  loading.value = true;
+  dismissGuide();
   card.value = null;
   hideUnitToast();
-  const transition =
-    pendingTransition && pendingTransition.targetSlug === props.vol ? pendingTransition : null;
-  pendingTransition = null;
-
-  const sameSeriesActive =
-    manifest.value !== null && manifest.value.seriesSlug === props.series && loader !== null;
-
-  if (!sameSeriesActive) {
+  dismissOverlays();
+  if (manifest.value?.seriesSlug !== props.series) {
+    crop.value = loadSeriesCrop(props.series, prefs.cropMode);
     pageUrls.value = {};
     pageErrors.value = {};
     loader?.dispose();
     loader = null;
   }
-
-  loadError.value = null;
-  hudVisible.value = false;
-  jumpOpen.value = false;
-
-  try {
-    const offlineUnit = await getOfflineUnit(volumeId.value);
-    if (id !== generation) return;
-    isOfflineBacked.value = offlineUnit !== null;
-
-    let seriesManifest = sameSeriesActive ? manifest.value! : null;
-    if (!seriesManifest) {
-      const offlineManifest = await getOfflineSeriesManifest(props.series);
-      if (offlineUnit && offlineManifest) {
-        seriesManifest = offlineManifest;
-      } else {
-        try {
-          seriesManifest = await fetchSeriesManifest(`/c/${props.series}/manifest.json`);
-        } catch (err) {
-          if (offlineManifest) {
-            seriesManifest = offlineManifest;
-          } else {
-            throw err;
-          }
-        }
-      }
-      if (id !== generation) return;
-      manifest.value = seriesManifest;
-      loader = new SeriesPageLoader(seriesManifest, isOfflineBacked.value, (idx) => {
-        delete pageUrls.value[idx];
-      });
-    } else {
-      loader?.setOfflineBacked(isOfflineBacked.value);
-    }
-
-    const unit = seriesManifest.units.find((u) => u.slug === props.vol);
-    if (!unit) {
-      loadError.value = "missingUnit";
-      loading.value = false;
-      return;
-    }
-
-    let remoteProgress = null;
-    if (typeof navigator === "undefined" || navigator.onLine) {
-      try {
-        remoteProgress = await fetchVolumeProgress(volumeId.value);
-      } catch {
-        // Offline or transient error: fall back cleanly to local progress.
-      }
-    }
-
-    if (id !== generation) return;
-    const localProgress = await getLocalProgress(volumeId.value);
-    if (id !== generation) return;
-    const best =
-      remoteProgress && (!localProgress || remoteProgress.version > localProgress.version)
-        ? await saveLocalProgress(remoteProgress)
-        : localProgress;
-    if (id !== generation) return;
-
-    const hydrated = hydrateBookProgress(best, unit.pageCount);
-    progressVersion.value = hydrated.version;
-    userEmail.value = hydrated.userEmail;
-    spreadOffset.value = hydrated.spreadOffset;
-    loading.value = false;
-
-    const last = transition?.position === "end" ? slots.value.at(-1) : null;
-    currentPageIndex.value = transition ? (last?.pages[0] ?? 0) : hydrated.pageIndex;
-    currentSplitHalf.value = last?.splitHalf ?? null;
-    if (transition) scheduleProgressSave();
-
-    await nextTick();
-    if (transition && id === generation) {
-      showUnitToast(unit.title);
-    }
-  } catch {
-    if (id !== generation) return;
-    loadError.value = "openError";
-    loading.value = false;
-  }
+  await session.open();
+  if (loadError.value) landing.value = null;
 }
 
 function handleKeyDown(e: KeyboardEvent) {
-  if (dialogOpen.value || loading.value || e.altKey || e.ctrlKey || e.metaKey) return;
+  if (guideVisible.value) {
+    e.preventDefault();
+    e.stopPropagation();
+    dismissGuide();
+    return;
+  }
+  if (dialogOpen.value || editingCrop.value || loading.value || e.altKey || e.ctrlKey || e.metaKey)
+    return;
 
   const target = e.target as HTMLElement | null;
   if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) {
@@ -636,6 +674,8 @@ function handleKeyDown(e: KeyboardEvent) {
   }
 
   if (e.key === " " && target?.closest("button, a")) return;
+  finishTurn?.();
+  if (landing.value) return;
   switch (e.key) {
     case "ArrowLeft":
     case "ArrowRight":
@@ -669,7 +709,7 @@ function handleKeyDown(e: KeyboardEvent) {
     case "c":
     case "C":
       e.preventDefault();
-      cropMargins.value = !cropMargins.value;
+      applyCrop(cropMargins.value ? "off" : (crop.value.lastMode ?? "auto"));
       break;
     case "f":
     case "F":
@@ -701,15 +741,15 @@ watch(
   },
 );
 
-watch([visualPageIndices, loading, isVertical], () => {
-  if (!isVertical.value && !loading.value) void loadPages(visualPageIndices.value);
+watch([windowPages, loading, isVertical], () => {
+  if (!isVertical.value && !loading.value) void loadPages(windowPages.value);
 });
 
 watch(background, setReaderColor, { immediate: true });
 
 onMounted(() => {
   document.addEventListener("visibilitychange", updateVisibility);
-  window.addEventListener("pagehide", flushProgress);
+  window.addEventListener("pagehide", finishAndFlush);
   void initializeUnit();
   window.addEventListener("keydown", handleKeyDown);
   document.addEventListener("fullscreenchange", handleFullscreenChange);
@@ -717,6 +757,7 @@ onMounted(() => {
   if (stageEl.value) {
     resizeObserver = new ResizeObserver((entries) => {
       for (const entry of entries) {
+        finishTurn?.();
         stageWidth.value = entry.contentRect.width;
         stageHeight.value = entry.contentRect.height;
       }
@@ -724,30 +765,22 @@ onMounted(() => {
     resizeObserver.observe(stageEl.value);
 
     gestureHandle = attachStageGestures(stageEl.value, {
-      onNext: () => turn("next"),
-      onPrev: () => turn("prev"),
-      isEnabled: () => !isVertical.value && !dialogOpen.value && !loading.value,
+      onTurn: turn,
+      onRelease: turn,
+      canWheelPage: () => fitMode.value === "contain",
+      isEnabled: () =>
+        !guideVisible.value &&
+        !isVertical.value &&
+        !dialogOpen.value &&
+        !editingCrop.value &&
+        !loading.value &&
+        !landing.value,
       getTapZonePreset: () => tapZonePreset.value,
       getReadingDirection: () => readingDirection.value,
       onToggleHud: toggleHud,
-      canNext: () => canNext.value,
-      canPrev: () => canPrev.value,
+      canNext: () => tiles.value.some((tile) => tile.step === 1),
+      canPrev: () => tiles.value.some((tile) => tile.step === -1),
       onTransformChange: (next) => {
-        const wasDragging = Boolean(transform.value.isDragging);
-        const nowDragging = Boolean(next.isDragging);
-        if (snapTimer !== null) {
-          window.clearTimeout(snapTimer);
-          snapTimer = null;
-        }
-        if (wasDragging && !nowDragging && next.scale <= 1.02 && next.tx === 0) {
-          isSnapAnimating.value = true;
-          snapTimer = window.setTimeout(() => {
-            isSnapAnimating.value = false;
-            snapTimer = null;
-          }, 210);
-        } else if (nowDragging) {
-          isSnapAnimating.value = false;
-        }
         transform.value = next;
       },
     });
@@ -755,17 +788,13 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
-  generation++;
   document.removeEventListener("visibilitychange", updateVisibility);
-  window.clearTimeout(guideTimer);
   setReaderColor(null);
 
   pageRequest++;
-  window.removeEventListener("pagehide", flushProgress);
-  flushProgress();
-  if (snapTimer !== null) {
-    window.clearTimeout(snapTimer);
-  }
+  window.removeEventListener("pagehide", finishAndFlush);
+  finishTurn?.();
+  session.close();
   if (toastTimer !== null) {
     window.clearTimeout(toastTimer);
   }
@@ -790,6 +819,8 @@ onUnmounted(() => {
     :data-hud-visible="hudVisible ? 'true' : 'false'"
     :data-offline-backed="isOfflineBacked ? 'true' : 'false'"
     :data-unit-id="volumeId"
+    :data-crop-mode="crop.cropMode"
+    @pointerdown.capture="finishTurn?.()"
   >
     <!-- Top Overlay HUD: single compact row with frosted glass -->
     <header
@@ -888,6 +919,29 @@ onUnmounted(() => {
         </button>
 
         <button
+          v-if="!isVertical"
+          type="button"
+          class="hud-icon-btn"
+          :title="t('showZones')"
+          :aria-label="t('showZones')"
+          data-testid="hud-zones"
+          @click="showGuide"
+        >
+          <svg
+            width="20"
+            height="20"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="12" r="9" />
+            <path d="M9.4 9a2.65 2.65 0 1 1 4.1 2.3c-1 .65-1.5 1-1.5 2.2M12 17v.1" />
+          </svg>
+        </button>
+        <button
           v-if="manifest && currentUnit"
           type="button"
           class="hud-icon-btn"
@@ -936,9 +990,11 @@ onUnmounted(() => {
         'is-vertical': isVertical,
         'is-zoomed': transform.scale > 1.02,
       }"
+      :inert="guideVisible"
       data-testid="reader-stage"
+      @load.capture="offerGuide"
     >
-      <div v-if="loading" class="stage-status">{{ manifest ? "" : t("opening") }}</div>
+      <div v-if="loading && !landing" class="stage-status">{{ manifest ? "" : t("opening") }}</div>
       <div v-else-if="loadError" class="stage-status error" role="alert" aria-live="polite">
         <p>{{ t(loadError) }}</p>
         <button type="button" class="btn-primary" @click="router.push(`/series/${props.series}`)">
@@ -957,12 +1013,12 @@ onUnmounted(() => {
         :page-urls="pageUrls"
         :page-errors="pageErrors"
         :webtoon-mode="webtoonMode"
-        :crop-margins="cropMargins"
+        :crop="crop"
         :current-page-index="currentPageIndex"
         :hud-visible="hudVisible"
         :preset="tapZonePreset"
         :direction="readingDirection"
-        @request-pages="loadPages"
+        @request-pages="loadPages($event.map(toSeriesPageIndex))"
         @page-change="trackPage"
         @toggle-hud="toggleHud"
         @dismiss-hud="dismissOverlays"
@@ -970,52 +1026,70 @@ onUnmounted(() => {
         @go-next-unit="nextUnit && switchUnit(nextUnit.slug)"
       />
 
-      <section
-        v-else-if="card && currentUnit"
-        class="transition-card"
-        data-testid="transition-card"
-        aria-live="polite"
-      >
-        <p>
-          {{ t(card === "next" ? "finishedTitle" : "currentTitle", { title: currentUnit.title }) }}
-        </p>
-        <h2>
-          {{
-            t(card === "next" ? "nextTitle" : "prevTitle", {
-              title: (card === "next" ? nextUnit?.title : prevUnit?.title) ?? "",
-            })
-          }}
-        </h2>
-        <button type="button" class="btn-primary" @click="turn(card)">
-          {{ t(card === "next" ? "continue" : "goBack") }}
-        </button>
-      </section>
-
       <div
-        v-else-if="manifest && currentUnit && currentSlot"
-        class="spread-canvas"
-        :class="{ 'is-animating': isSnapAnimating }"
-        :style="transformStyle"
-        :data-slot-wide="currentSlot.isWide ? 'true' : 'false'"
-        :data-slot-pages="currentSlot.pages.join(',')"
-        :data-split-half="currentSlot.splitHalf ?? 'none'"
-        data-testid="spread-canvas"
+        v-else-if="manifest && currentUnit"
+        ref="track"
+        class="pager-track"
+        :style="{ transform: trackTransform(transform.scale <= 1.02 ? transform.tx : 0) }"
       >
-        <PageFrame
-          v-for="(localIdx, pos) in visualPageIndices"
-          :key="`${currentUnit.slug}-${localIdx}-${currentSlot.splitHalf ?? 'full'}`"
-          :page="unitPages[localIdx]"
-          :display-index="localIdx"
-          :image-url="pageUrls[toSeriesPageIndex(localIdx)]"
-          :error="pageErrors[toSeriesPageIndex(localIdx)]"
-          :crop-margins="cropMargins"
-          :fit-mode="fitMode"
-          :stage-width="stageWidth"
-          :stage-height="stageHeight"
-          :slot-columns="slotColumns"
-          :split-half="currentSlot.splitHalf"
-          :align="visualPageIndices.length === 2 ? (pos === 0 ? 'right' : 'left') : 'center'"
-        />
+        <div
+          v-for="tile in tiles"
+          :key="tile.key"
+          class="pager-slot"
+          :class="{ 'fit-page': !tile.card && fitMode !== 'contain' }"
+          :inert="tile.step !== 0"
+          :style="{ transform: trackTransform(tile.x) }"
+        >
+          <section
+            v-if="tile.card"
+            class="transition-card"
+            :data-testid="tile.step === 0 ? 'transition-card' : undefined"
+            aria-live="polite"
+          >
+            <p>
+              {{
+                t(tile.card === "next" ? "finishedTitle" : "currentTitle", {
+                  title: currentUnit.title,
+                })
+              }}
+            </p>
+            <h2>
+              {{ t(tile.card === "next" ? "nextTitle" : "prevTitle", { title: tile.unit.title }) }}
+            </h2>
+            <button type="button" class="btn-primary" @click="turn(tile.card)">
+              {{ t(tile.card === "next" ? "continue" : "goBack") }}
+            </button>
+          </section>
+          <div
+            v-else-if="tile.slot"
+            class="spread-canvas"
+            :style="tile.step === 0 ? zoomStyle : undefined"
+            :data-slot-wide="tile.slot.isWide"
+            :data-slot-pages="tile.slot.pages.join(',')"
+            :data-split-half="tile.slot.splitHalf ?? 'none'"
+            :data-testid="tile.step === 0 ? 'spread-canvas' : undefined"
+          >
+            <PageFrame
+              v-for="(localIdx, pos) in tile.pages"
+              :key="localIdx"
+              :page="manifest.pages[tile.unit.startPage + localIdx]"
+              :display-index="localIdx"
+              :image-url="pageUrls[tile.unit.startPage + localIdx]"
+              :error="pageErrors[tile.unit.startPage + localIdx]"
+              :crop="crop"
+              :fit-mode="fitMode"
+              :stage-width="stageWidth"
+              :stage-height="stageHeight"
+              :facing="
+                tile.pages.length === 2
+                  ? manifest.pages[tile.unit.startPage + tile.pages[1 - pos]]
+                  : undefined
+              "
+              :split-half="tile.slot.splitHalf"
+              :align="tile.pages.length === 2 ? (pos === 0 ? 'right' : 'left') : 'center'"
+            />
+          </div>
+        </div>
       </div>
     </div>
 
@@ -1087,7 +1161,7 @@ onUnmounted(() => {
         <button type="submit" class="jump-go btn-primary">{{ t("go") }}</button>
       </form>
 
-      <div class="bottom-capsule">
+      <div class="bottom-capsule" :class="{ 'is-rtl': readingDirection === 'rtl' }">
         <button
           type="button"
           class="hud-icon-btn"
@@ -1171,7 +1245,9 @@ onUnmounted(() => {
       v-model:reading-mode="readingMode"
       v-model:webtoon-mode="webtoonMode"
       v-model:fit-mode="fitMode"
-      v-model:crop-margins="cropMargins"
+      :crop-mode="crop.cropMode"
+      @update:crop-mode="selectCrop"
+      @show-zones="showGuide"
       v-model:split-spreads="splitSpreads"
       v-model:reading-direction="readingDirection"
       v-model:reader-theme="readerTheme"
@@ -1199,7 +1275,36 @@ onUnmounted(() => {
       @select="switchUnit($event, 'resume')"
       @close="dialogOpen = false"
     />
-    <TapZoneOverlay :visible="guideVisible" :direction="readingDirection" :preset="tapZonePreset" />
+    <ManualCropDialog
+      v-if="editingCrop"
+      :initial="crop.manualInsets"
+      @done="finishCrop"
+      @cancel="editingCrop = false"
+      v-slot="{ width, height, insets }"
+    >
+      <PageFrame
+        v-for="(localIdx, pos) in visualPageIndices"
+        :key="localIdx"
+        :page="unitPages[localIdx]"
+        :display-index="localIdx"
+        :image-url="pageUrls[toSeriesPageIndex(localIdx)]"
+        :error="pageErrors[toSeriesPageIndex(localIdx)]"
+        :crop="{ cropMode: 'manual', manualInsets: insets }"
+        fit-mode="contain"
+        :stage-width="width"
+        :stage-height="height"
+        :facing="visualPageIndices.length === 2 ? unitPages[visualPageIndices[1 - pos]] : undefined"
+        :split-half="currentSlot?.splitHalf"
+        :align="visualPageIndices.length === 2 ? (pos === 0 ? 'right' : 'left') : 'center'"
+      />
+    </ManualCropDialog>
+    <TapZoneOverlay
+      :visible="guideVisible"
+      :direction="readingDirection"
+      :preset="tapZonePreset"
+      :vertical="isVertical"
+      @dismiss="dismissGuide"
+    />
   </div>
 </template>
 
@@ -1263,29 +1368,47 @@ onUnmounted(() => {
   padding: 0.65rem 1.6rem;
 }
 
-.reader-stage.fit-scroll {
+.pager-track,
+.pager-slot {
+  position: absolute;
+  inset: 0;
+}
+
+.pager-track {
+  will-change: transform;
+}
+
+.pager-slot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: clip;
+}
+
+.pager-slot.fit-page {
   overflow: auto;
   align-items: flex-start;
   justify-content: safe center;
+  overscroll-behavior: contain;
 }
 
 .reader-stage.fit-scroll:not(.is-zoomed) {
   touch-action: pan-x pan-y;
 }
 
-.spread-canvas {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0;
-  transform-origin: center center;
-  will-change: transform;
+.reader-root[data-fit-mode="width"] .reader-stage.fit-scroll:not(.is-zoomed) {
+  touch-action: pan-y;
 }
 
-.spread-canvas.is-animating {
-  @media (prefers-reduced-motion: no-preference) {
-    transition: transform 190ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
+.reader-stage.is-zoomed .pager-slot {
+  touch-action: none;
+}
+
+.spread-canvas {
+  display: flex;
+  gap: 0;
+  align-items: center;
+  flex: none;
 }
 
 .stage-status {
@@ -1490,6 +1613,13 @@ onUnmounted(() => {
 .hud-bottom.is-visible .bottom-capsule,
 .hud-bottom.is-visible .jump-popover {
   pointer-events: auto;
+}
+
+.bottom-capsule.is-rtl {
+  flex-direction: row-reverse;
+}
+.bottom-capsule.is-rtl .hud-icon-btn svg {
+  transform: scaleX(-1);
 }
 
 .bottom-capsule {

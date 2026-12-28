@@ -1,6 +1,7 @@
 import type {
   LibraryResponse,
   ProgressUpdateInput,
+  ProgressState,
   SyncReadingMode,
   ReadingProgress,
   SeriesDetailResponse,
@@ -9,6 +10,7 @@ import type {
   UnitKind,
   UnitSummary,
 } from "../shared/types.ts";
+import { continueReading } from "../shared/unit-progress.ts";
 import { authenticateRequest, type AuthEnv, type AuthOptions } from "./auth.ts";
 import {
   cacheControlForPath,
@@ -32,6 +34,7 @@ export interface HandleRequestOptions {
 }
 
 interface SeriesRow {
+  is_favorite: number;
   slug: string;
   title: string;
   author: string;
@@ -115,7 +118,7 @@ function mapProgressRow(row: ProgressRow): ReadingProgress {
   };
 }
 
-function mapVolumeRow(row: VolumeRow, progress: ReadingProgress | null): UnitSummary {
+function mapVolumeRow(row: VolumeRow, state?: ProgressState): UnitSummary {
   return {
     id: row.id,
     seriesSlug: row.series_slug,
@@ -130,7 +133,8 @@ function mapVolumeRow(row: VolumeRow, progress: ReadingProgress | null): UnitSum
     coverPath: row.cover_path,
     manifestPath: row.manifest_path,
     updatedAt: row.updated_at,
-    progress,
+    progress: state?.progress ?? null,
+    revision: state?.revision ?? 0,
   };
 }
 
@@ -153,6 +157,7 @@ function mapSeriesRow(row: SeriesRow, units: UnitSummary[]): SeriesSummary {
 
   return {
     slug: row.slug,
+    isFavorite: row.is_favorite === 1,
     title: row.title,
     author: row.author,
     description: row.description,
@@ -204,66 +209,62 @@ function isLoopbackOrigin(origin: string): boolean {
 
 const SERIES_COLUMNS = `slug, title, author, description, original_title, status, tags_json,
   default_direction, default_layout, bangumi_id, cover_path, unit_kind, manifest_path,
-  asset_shard, unit_count, page_count, total_bytes, updated_at`;
+  asset_shard, unit_count, page_count, total_bytes, updated_at,
+  EXISTS (SELECT 1 FROM user_favorites WHERE user_email = ? AND series_slug = series.slug) AS is_favorite`;
+
+const PROGRESS_QUERY = `SELECT v.id, COALESCE(r.revision, 0) AS revision, p.*
+  FROM volumes v
+  LEFT JOIN progress_resets r ON r.volume_id = v.id AND r.user_email = ?1
+  LEFT JOIN reading_progress p ON p.volume_id = v.id AND p.user_email = ?1`;
+
+type StateRow = ProgressRow & { id: string; revision: number };
+
+function progressState(row: StateRow): ProgressState {
+  return {
+    volumeId: row.id,
+    revision: row.revision,
+    progress: row.volume_id ? mapProgressRow(row) : null,
+  };
+}
+
+async function progressByVolume(env: WorkerEnv, email: string, slug?: string) {
+  const { results } = await env.DB.prepare(
+    PROGRESS_QUERY + (slug ? " WHERE v.series_slug = ?2" : ""),
+  )
+    .bind(email, ...(slug ? [slug] : []))
+    .all<StateRow>();
+  return new Map(results.map((row) => [row.id, progressState(row)]));
+}
 
 async function handleLibrary(env: WorkerEnv, email: string, mode: "access" | "local-dev") {
-  const [seriesRes, volumesRes, progressRes] = await Promise.all([
-    env.DB.prepare(
-      `SELECT ${SERIES_COLUMNS} FROM series ORDER BY title COLLATE NOCASE ASC`,
-    ).all<SeriesRow>(),
+  const [seriesRes, volumesRes, progress] = await Promise.all([
+    env.DB.prepare(`SELECT ${SERIES_COLUMNS} FROM series ORDER BY title COLLATE NOCASE ASC`)
+      .bind(email)
+      .all<SeriesRow>(),
     env.DB.prepare(
       `SELECT id, series_slug, slug, title, volume_number, sort_order, start_page, unit_kind, page_count, total_bytes, cover_path, manifest_path, updated_at
        FROM volumes ORDER BY series_slug ASC, sort_order ASC, start_page ASC`,
     ).all<VolumeRow>(),
-    env.DB.prepare(
-      `SELECT user_email, volume_id, page_index, total_pages, reading_mode, spread_offset, crop_margins, version, updated_at
-       FROM reading_progress WHERE user_email = ? ORDER BY updated_at DESC`,
-    )
-      .bind(email)
-      .all<ProgressRow>(),
+    progressByVolume(env, email),
   ]);
 
-  const progressByVolume = new Map<string, ReadingProgress>();
-  for (const row of progressRes.results ?? []) {
-    progressByVolume.set(row.volume_id, mapProgressRow(row));
-  }
-
   const unitsBySeries = new Map<string, UnitSummary[]>();
-  const unitLookup = new Map<string, UnitSummary>();
 
   for (const row of volumesRes.results ?? []) {
-    const summary = mapVolumeRow(row, progressByVolume.get(row.id) ?? null);
+    const summary = mapVolumeRow(row, progress.get(row.id));
     const list = unitsBySeries.get(row.series_slug) ?? [];
     list.push(summary);
     unitsBySeries.set(row.series_slug, list);
-    unitLookup.set(row.id, summary);
   }
 
-  const seriesMetaBySlug = new Map<string, SeriesSummary>();
-  const series: SeriesSummary[] = (seriesRes.results ?? []).map((row) => {
-    const mapped = mapSeriesRow(row, unitsBySeries.get(row.slug) ?? []);
-    seriesMetaBySlug.set(row.slug, mapped);
-    return mapped;
-  });
-
-  const continueReading: LibraryResponse["continueReading"] = [];
-  for (const row of progressRes.results ?? []) {
-    const unit = unitLookup.get(row.volume_id);
-    if (!unit) continue;
-    const parent = seriesMetaBySlug.get(unit.seriesSlug);
-    continueReading.push({
-      seriesSlug: unit.seriesSlug,
-      seriesTitle: parent?.title ?? unit.seriesSlug,
-      seriesCoverPath: parent?.coverPath ?? unit.coverPath,
-      unitKind: unit.unitKind,
-      unit,
-    });
-  }
+  const series = (seriesRes.results ?? []).map((row) =>
+    mapSeriesRow(row, unitsBySeries.get(row.slug) ?? []),
+  );
 
   const body: LibraryResponse = {
     user: { email, mode },
     series,
-    continueReading,
+    continueReading: continueReading(series),
   };
   return jsonResponse(body);
 }
@@ -274,9 +275,9 @@ async function handleSeriesDetail(
   mode: "access" | "local-dev",
   slug: string,
 ) {
-  const [seriesRow, volumesRes, progressRes] = await Promise.all([
+  const [seriesRow, volumesRes, progress] = await Promise.all([
     env.DB.prepare(`SELECT ${SERIES_COLUMNS} FROM series WHERE slug = ?`)
-      .bind(slug)
+      .bind(email, slug)
       .first<SeriesRow>(),
     env.DB.prepare(
       `SELECT id, series_slug, slug, title, volume_number, sort_order, start_page, unit_kind, page_count, total_bytes, cover_path, manifest_path, updated_at
@@ -284,28 +285,12 @@ async function handleSeriesDetail(
     )
       .bind(slug)
       .all<VolumeRow>(),
-    env.DB.prepare(
-      `SELECT rp.user_email, rp.volume_id, rp.page_index, rp.total_pages, rp.reading_mode, rp.spread_offset, rp.crop_margins, rp.version, rp.updated_at
-       FROM reading_progress rp
-       INNER JOIN volumes v ON v.id = rp.volume_id
-       WHERE rp.user_email = ? AND v.series_slug = ?`,
-    )
-      .bind(email, slug)
-      .all<ProgressRow>(),
+    progressByVolume(env, email, slug),
   ]);
 
-  if (!seriesRow) {
-    return jsonResponse({ error: "Series not found" }, 404);
-  }
+  if (!seriesRow) return jsonResponse({ error: "Series not found" }, 404);
 
-  const progressByVolume = new Map<string, ReadingProgress>();
-  for (const row of progressRes.results ?? []) {
-    progressByVolume.set(row.volume_id, mapProgressRow(row));
-  }
-
-  const units = (volumesRes.results ?? []).map((row) =>
-    mapVolumeRow(row, progressByVolume.get(row.id) ?? null),
-  );
+  const units = (volumesRes.results ?? []).map((row) => mapVolumeRow(row, progress.get(row.id)));
 
   const body: SeriesDetailResponse = {
     user: { email, mode },
@@ -314,14 +299,98 @@ async function handleSeriesDetail(
   return jsonResponse(body);
 }
 
-async function handleGetProgress(env: WorkerEnv, email: string, volumeId: string) {
-  const row = await env.DB.prepare(
-    "SELECT user_email, volume_id, page_index, total_pages, reading_mode, spread_offset, crop_margins, version, updated_at FROM reading_progress WHERE user_email = ? AND volume_id = ?",
-  )
-    .bind(email, volumeId)
-    .first<ProgressRow>();
+async function handleSeriesAction(
+  request: Request,
+  env: WorkerEnv,
+  email: string,
+  slug: string,
+  resource: string,
+) {
+  if (
+    resource === "progress" &&
+    request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json"
+  ) {
+    return jsonResponse({ error: "Expected JSON" }, 415);
+  }
+  const exists = await env.DB.prepare("SELECT 1 FROM series WHERE slug = ?").bind(slug).first();
+  if (!exists) return jsonResponse({ error: "Series not found" }, 404);
 
-  return jsonResponse({ progress: row ? mapProgressRow(row) : null });
+  const body = await request
+    .json<{ favorite?: unknown; action?: unknown; volumeId?: unknown }>()
+    .catch(() => null);
+  if (resource === "favorite") {
+    if (typeof body?.favorite !== "boolean")
+      return jsonResponse({ error: "Invalid favorite" }, 400);
+    if (body.favorite) {
+      await env.DB.prepare(
+        "INSERT OR REPLACE INTO user_favorites (user_email, series_slug, created_at) VALUES (?, ?, ?)",
+      )
+        .bind(email, slug, new Date().toISOString())
+        .run();
+    } else {
+      await env.DB.prepare("DELETE FROM user_favorites WHERE user_email = ? AND series_slug = ?")
+        .bind(email, slug)
+        .run();
+    }
+    return jsonResponse({ favorite: body.favorite });
+  }
+
+  if (body?.action !== "clear" && body?.action !== "mark-read")
+    return jsonResponse({ error: "Invalid action" }, 400);
+  if (
+    body.volumeId !== undefined &&
+    (typeof body.volumeId !== "string" || !body.volumeId.startsWith(slug + "/"))
+  ) {
+    return jsonResponse({ error: "Invalid volume" }, 400);
+  }
+  return resetProgress(env, email, body.action, slug, body.volumeId);
+}
+
+async function resetProgress(
+  env: WorkerEnv,
+  email: string,
+  action: "clear" | "mark-read",
+  slug: string,
+  volumeId?: string,
+) {
+  const filter = volumeId ? "series_slug = ? AND id = ?" : "series_slug = ?";
+  const args = volumeId ? [slug, volumeId] : [slug];
+  const reset = env.DB.prepare(
+    `INSERT INTO progress_resets(user_email, volume_id, revision)
+     SELECT ?, id, 1 FROM volumes WHERE ${filter}
+     ON CONFLICT(user_email, volume_id) DO UPDATE SET revision = revision + 1
+     RETURNING volume_id, revision`,
+  ).bind(email, ...args);
+  const change =
+    action === "clear"
+      ? env.DB.prepare(`DELETE FROM reading_progress WHERE user_email = ?
+        AND volume_id IN (SELECT id FROM volumes WHERE ${filter})`).bind(email, ...args)
+      : env.DB.prepare(
+          `INSERT INTO reading_progress (user_email, volume_id, page_index, total_pages, updated_at)
+       SELECT ?, id, MAX(0, page_count - 1), page_count, ? FROM volumes WHERE ${filter}
+       ON CONFLICT(user_email, volume_id) DO UPDATE SET
+         page_index = excluded.page_index, total_pages = excluded.total_pages,
+         version = reading_progress.version + 1, updated_at = excluded.updated_at
+       RETURNING *`,
+        ).bind(email, new Date().toISOString(), ...args);
+  const [resets, records] = await env.DB.batch<ProgressRow & { revision: number }>([reset, change]);
+  const byId = new Map(records.results.map((row) => [row.volume_id, mapProgressRow(row)]));
+  const changes = resets.results.map((row) => ({
+    volumeId: row.volume_id,
+    revision: row.revision,
+    progress: byId.get(row.volume_id) ?? null,
+  }));
+  if (volumeId && !changes.length) return jsonResponse({ error: "Volume not found" }, 404);
+  return jsonResponse({ changes });
+}
+
+async function handleGetProgress(env: WorkerEnv, email: string, volumeId: string, stale = false) {
+  const row = await env.DB.prepare(PROGRESS_QUERY + " WHERE v.id = ?2")
+    .bind(email, volumeId)
+    .first<StateRow>();
+  if (!row) return jsonResponse({ error: "Volume not found" }, 404);
+  const state = progressState(row);
+  return jsonResponse(stale ? { ...state, applied: false, stale: true } : state);
 }
 
 function parseProgressPayload(raw: unknown): ProgressUpdateInput | null {
@@ -330,6 +399,9 @@ function parseProgressPayload(raw: unknown): ProgressUpdateInput | null {
   const pageIndex = obj.pageIndex;
   const totalPages = obj.totalPages;
   const version = obj.version;
+  const baseRevision = obj.baseRevision ?? 0;
+  if (typeof baseRevision !== "number" || !Number.isSafeInteger(baseRevision) || baseRevision < 0)
+    return null;
   if (
     typeof pageIndex !== "number" ||
     !Number.isInteger(pageIndex) ||
@@ -338,13 +410,14 @@ function parseProgressPayload(raw: unknown): ProgressUpdateInput | null {
     !Number.isInteger(totalPages) ||
     totalPages < 0 ||
     typeof version !== "number" ||
-    !Number.isInteger(version) ||
+    !Number.isSafeInteger(version) ||
     version < 1
   ) {
     return null;
   }
 
   return {
+    baseRevision,
     pageIndex,
     totalPages,
     readingMode: toReadingMode(obj.readingMode),
@@ -373,30 +446,18 @@ async function handlePutProgress(
     return jsonResponse({ error: "Invalid progress payload" }, 400);
   }
 
-  const existing = await env.DB.prepare(
-    "SELECT user_email, volume_id, page_index, total_pages, reading_mode, spread_offset, crop_margins, version, updated_at FROM reading_progress WHERE user_email = ? AND volume_id = ?",
-  )
-    .bind(email, volumeId)
-    .first<ProgressRow>();
-
-  if (existing && existing.version >= payload.version) {
-    return jsonResponse({
-      applied: false,
-      stale: true,
-      progress: mapProgressRow(existing),
-    });
-  }
-
   const now = new Date().toISOString();
   const clampedPage =
     payload.totalPages > 0
       ? Math.min(payload.pageIndex, payload.totalPages - 1)
       : payload.pageIndex;
 
-  await env.DB.prepare(
+  const updated = await env.DB.prepare(
     `INSERT INTO reading_progress (
       user_email, volume_id, page_index, total_pages, reading_mode, spread_offset, crop_margins, version, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) SELECT ?1, id, ?3, ?4, ?5, ?6, ?7, ?8, ?9 FROM volumes
+    WHERE id = ?2 AND COALESCE((SELECT revision FROM progress_resets
+      WHERE user_email = ?1 AND volume_id = ?2), 0) = ?10
     ON CONFLICT(user_email, volume_id) DO UPDATE SET
       page_index = excluded.page_index,
       total_pages = excluded.total_pages,
@@ -405,7 +466,7 @@ async function handlePutProgress(
       crop_margins = excluded.crop_margins,
       version = excluded.version,
       updated_at = excluded.updated_at
-    WHERE excluded.version > reading_progress.version`,
+    WHERE excluded.version > reading_progress.version RETURNING *`,
   )
     .bind(
       email,
@@ -417,20 +478,16 @@ async function handlePutProgress(
       payload.cropMargins ? 1 : 0,
       payload.version,
       now,
+      payload.baseRevision,
     )
-    .run();
-
-  const updated = await env.DB.prepare(
-    "SELECT user_email, volume_id, page_index, total_pages, reading_mode, spread_offset, crop_margins, version, updated_at FROM reading_progress WHERE user_email = ? AND volume_id = ?",
-  )
-    .bind(email, volumeId)
     .first<ProgressRow>();
-
-  const applied = updated ? updated.version === payload.version : false;
+  if (!updated) return handleGetProgress(env, email, volumeId, true);
   return jsonResponse({
-    applied,
-    stale: !applied,
-    progress: updated ? mapProgressRow(updated) : null,
+    volumeId,
+    revision: payload.baseRevision,
+    applied: true,
+    stale: false,
+    progress: mapProgressRow(updated),
   });
 }
 
@@ -485,7 +542,7 @@ async function handleContentProxy(
     if (!headers.has("Accept-Ranges")) {
       headers.set("Accept-Ranges", "bytes");
     }
-    if (upstream.status === 200) {
+    if ([200, 206, 304].includes(upstream.status)) {
       headers.set("Cache-Control", cacheControl);
     }
     return new Response(request.method === "HEAD" ? null : upstream.body, {
@@ -546,7 +603,7 @@ async function handleContentProxy(
   if (!headers.has("Accept-Ranges")) {
     headers.set("Accept-Ranges", "bytes");
   }
-  if (upstream.status === 200 || upstream.status === 206) {
+  if ([200, 206, 304].includes(upstream.status)) {
     headers.set("Cache-Control", cacheControl);
   }
 
@@ -574,6 +631,10 @@ export async function handleRequest(
       return jsonResponse({ error: "Unauthorized" }, 401);
     }
 
+    const expected = request.headers.get("X-MangaRoom-Reader");
+    if (expected !== null && expected !== encodeURIComponent(user.email)) {
+      return jsonResponse({ error: "Reader changed" }, 401);
+    }
     if (isContent) {
       return handleContentProxy(request, env, pathname, options);
     }
@@ -590,9 +651,11 @@ export async function handleRequest(
       return handleLibrary(env, user.email, user.mode);
     }
 
-    const seriesMatch = /^\/api\/series\/([^/]+)$/.exec(pathname);
+    const seriesMatch = /^\/api\/series\/([^/]+)(?:\/(favorite|progress))?$/.exec(pathname);
     if (seriesMatch) {
-      if (request.method !== "GET") {
+      const resource = seriesMatch[2];
+      const method = resource === "favorite" ? "PUT" : resource === "progress" ? "POST" : "GET";
+      if (request.method !== method) {
         return jsonResponse({ error: "Method Not Allowed" }, 405);
       }
       let slug: string;
@@ -601,6 +664,7 @@ export async function handleRequest(
       } catch {
         return jsonResponse({ error: "Invalid series slug" }, 400);
       }
+      if (resource) return handleSeriesAction(request, env, user.email, slug, resource);
       return handleSeriesDetail(env, user.email, user.mode, slug);
     }
 
@@ -615,6 +679,9 @@ export async function handleRequest(
 
       if (request.method === "GET") {
         return handleGetProgress(env, user.email, volumeId);
+      }
+      if (request.method === "DELETE") {
+        return resetProgress(env, user.email, "clear", volumeId.split("/")[0], volumeId);
       }
       if (request.method === "PUT") {
         return handlePutProgress(request, env, user.email, volumeId);

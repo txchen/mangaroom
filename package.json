@@ -1,6 +1,6 @@
 {
   "name": "mangaroom",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "private": false,
   "description": "Self-hosted manga library and offline reader for Cloudflare Workers",
   "repository": {
@@ -36,6 +36,7 @@
     "docs",
     "migrations",
     "LICENSE",
+    "THIRD-PARTY-NOTICES.txt",
     "README.md"
   ],
   "type": "module",

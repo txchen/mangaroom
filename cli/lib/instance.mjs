@@ -5,6 +5,7 @@ import path from "node:path";
 import fs from "node:fs/promises";
 
 export const packageRoot = fileURLToPath(new URL("../../", import.meta.url));
+export const { version } = await readJson(path.join(packageRoot, "package.json"));
 const exec = promisify(execFile);
 const cfBin = fileURLToPath(new URL("bin/cf", import.meta.resolve("cf/package.json")));
 function runCfbox(args) {
@@ -102,7 +103,11 @@ export async function query(sql, worker) {
 export async function init(dir, force) {
   await fs.mkdir(path.join(dir, "library"), { recursive: true });
   const files = {
-    "package.json": json({ private: true, type: "module", dependencies: { mangaroom: "^0.1.0" } }),
+    "package.json": json({
+      private: true,
+      type: "module",
+      dependencies: { mangaroom: `^${version}` },
+    }),
     "instance.json": json({ suwayomiDownloads: "", suwayomiUrl: "http://127.0.0.1:4567" }),
     ".gitignore": "node_modules/\n.work/\n.cloudflare/\n.dev.vars\n.env\n",
   };

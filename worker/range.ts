@@ -64,18 +64,17 @@ export function contentTypeForPath(pathname: string): string {
   if (lower.endsWith(".webp")) return "image/webp";
   if (lower.endsWith(".png")) return "image/png";
   if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
-  if (lower.endsWith(".bin")) return "application/octet-stream";
   return "application/octet-stream";
 }
 
 export function cacheControlForPath(pathname: string): string {
   if (/\/pack-[0-9a-f]{6,}\.bin$/i.test(pathname)) {
-    return "public, max-age=31536000, immutable";
+    return "private, max-age=31536000, immutable";
   }
   if (pathname.endsWith("cover.webp") || /\/covers\/[^/]+\.webp$/i.test(pathname)) {
-    return "public, max-age=3600";
+    return "private, max-age=3600";
   }
-  return "public, max-age=300";
+  return "private, max-age=300";
 }
 
 export function serveBytesWithRange(

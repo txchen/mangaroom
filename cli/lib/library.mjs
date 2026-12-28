@@ -155,6 +155,33 @@ export async function checkLivePacks(box, manifest) {
     );
 }
 
+export async function updateCatalog(worker, lines, { temporary, seriesDir, seed, metadataSlug }) {
+  const batches = [];
+  for (let i = 0; i < lines.length; i += 50) batches.push(lines.slice(i, i + 50));
+  try {
+    for (const [i, batch] of batches.entries()) {
+      const [result] = await query(batch.join("\n"), worker);
+      if (metadataSlug && i === 0 && result.results.length !== 1)
+        throw new Error("Missing D1 series: " + metadataSlug);
+    }
+  } catch (error) {
+    const commands = [];
+    for (const [i, batch] of batches.entries()) {
+      const file = path.join(temporary, `batch-${i + 1}.json`);
+      await saveJson(
+        file,
+        batch.map((sql) => ({ sql })),
+      );
+      commands.push(`npx cf d1 query ${worker.env.DB.id} --batch @${file}`);
+    }
+    throw new Error(
+      `Remote assets synced, but D1 catalog update failed. Stage: ${seriesDir}. Seed SQL: ${seed}.\n` +
+        `Fix the error and replay these idempotent batches from the instance directory:\n${commands.join("\n")}\n${error.stderr?.trim() || error.message}`,
+      { cause: error },
+    );
+  }
+}
+
 export async function syncMetadata(slug, flags) {
   const entry = await readJson(libraryFile(slug));
   const { manifest } = await openSeries(slug, flags["manifest-origin"]);
@@ -164,22 +191,26 @@ export async function syncMetadata(slug, flags) {
     await checkLivePacks(await assetsConfig(worker), manifest);
     const prefix = "/c/" + slug + "/";
     await fs.mkdir(".work", { recursive: true });
-    const overlay = await fs.mkdtemp(".work/meta-");
+    const temporary = await fs.mkdtemp(".work/meta-");
+    const seriesDir = path.join(temporary, slug);
+    const seed = path.join(temporary, "seed.sql");
+    const lines = [metadataSql(updated)];
+    if (entry.units?.some((u) => u.sortOrder !== undefined)) lines.push(...unitOrderSql(updated));
+    let preserve = false;
     try {
-      await saveJson(path.join(overlay, "manifest.json"), updated);
-      await cfbox("sync", "--overlay", "--prefix", prefix, "--dir", overlay);
+      await saveJson(path.join(seriesDir, "manifest.json"), updated);
+      await fs.writeFile(seed, lines.join("\n") + "\n");
+      await cfbox("sync", "--overlay", "--prefix", prefix, "--dir", seriesDir);
+      preserve = true;
+      await saveJson(path.join(stageDir(slug), "manifest.json"), updated);
+      await updateCatalog(worker, lines, { temporary, seriesDir, seed, metadataSlug: slug });
+      preserve = false;
     } finally {
-      await fs.rm(overlay, { recursive: true, force: true });
-    }
-    const [result] = await query(metadataSql(updated), worker);
-    if (result.results.length !== 1) throw new Error("Missing D1 series: " + slug);
-    if (entry.units?.some((u) => u.sortOrder !== undefined)) {
-      const lines = unitOrderSql(updated);
-      for (let i = 0; i < lines.length; i += 50)
-        await query(lines.slice(i, i + 50).join("\n"), worker);
+      if (!preserve) await fs.rm(temporary, { recursive: true, force: true });
     }
     console.log("Updated D1 series:", slug);
+  } else {
+    await saveJson(path.join(stageDir(slug), "manifest.json"), updated);
   }
-  await saveJson(path.join(stageDir(slug), "manifest.json"), updated);
   console.log("Updated manifest:", slug);
 }

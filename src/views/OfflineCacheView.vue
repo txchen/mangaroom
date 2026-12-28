@@ -1,21 +1,18 @@
 <script setup lang="ts">
+import { activeDownload, downloadOffline } from "../lib/offline-download.ts";
 import { useI18n } from "../lib/i18n.ts";
 import { computed, onMounted, ref } from "vue";
 import { RouterLink } from "vue-router";
 import type { LibraryResponse, SeriesSummary, UnitSummary } from "../../shared/types.ts";
-import { fetchLibrary, formatBytes } from "../lib/api.ts";
-import { flushPendingProgressQueue } from "../lib/progress-sync.ts";
+import { formatBytes } from "../lib/api.ts";
+import { flushPendingProgressQueue, loadLibrary, pendingCount } from "../lib/progress-sync.ts";
 import {
   detectStorageBackend,
-  downloadSeriesOffline,
-  downloadUnitOffline,
-  getCachedLibrary,
   listCachedPacks,
   listOfflineUnits,
   listPendingProgress,
   removeSeriesOffline,
   removeUnitOffline,
-  saveCachedLibrary,
   type CachedPackRecord,
   type OfflineUnitRecord,
   type StorageBackend,
@@ -27,11 +24,13 @@ const offlineUnits = ref<OfflineUnitRecord[]>([]);
 const cachedPacks = ref<CachedPackRecord[]>([]);
 const library = ref<LibraryResponse | null>(null);
 const backend = ref<StorageBackend>("opfs");
-const pendingCount = ref(0);
 const syncing = ref(false);
-const activeDownloadKey = ref<string | null>(null);
-const progressMap = ref<Record<string, number>>({});
-const notice = ref<"downloadError" | number | null>(null);
+const notice = ref<"downloadError" | "incompatibleDownload" | number | null>(null);
+
+const orphans = computed(() => {
+  const ids = new Set(library.value?.series.flatMap((s) => s.units.map((u) => u.id)));
+  return offlineUnits.value.filter((u) => !ids.has(u.unitId));
+});
 
 const offlineById = computed(() => new Map(offlineUnits.value.map((u) => [u.unitId, u])));
 
@@ -74,73 +73,31 @@ function seriesOfflineCount(series: SeriesSummary): number {
 }
 
 async function refresh() {
-  const [units, packs, pending, detected] = await Promise.all([
+  const [units, packs, detected] = await Promise.all([
     listOfflineUnits(),
     listCachedPacks(),
-    listPendingProgress(),
     detectStorageBackend(),
   ]);
   offlineUnits.value = units.sort((a, b) => b.downloadedAt.localeCompare(a.downloadedAt));
   cachedPacks.value = packs;
-  pendingCount.value = pending.length;
   backend.value = detected;
-
-  try {
-    const remote = await fetchLibrary();
-    await saveCachedLibrary(remote);
-    library.value = remote;
-  } catch {
-    library.value = await getCachedLibrary();
-  }
+  pendingCount.value = (await listPendingProgress()).length;
 }
 
-async function handleDownloadSeries(series: SeriesSummary) {
-  if (activeDownloadKey.value) return;
-  const key = `series:${series.slug}`;
-  activeDownloadKey.value = key;
+async function download(series: SeriesSummary, unit?: UnitSummary) {
   notice.value = null;
-  progressMap.value = { ...progressMap.value, [key]: 0.05 };
-  try {
-    await downloadSeriesOffline(series.slug, (f) => {
-      progressMap.value = { ...progressMap.value, [key]: f };
-    });
-    await refresh();
-  } catch {
-    notice.value = "downloadError";
-  } finally {
-    const next = { ...progressMap.value };
-    delete next[key];
-    progressMap.value = next;
-    activeDownloadKey.value = null;
-  }
+  notice.value = (await downloadOffline(series.slug, unit)) ?? null;
+  await refresh();
 }
 
 async function handleRemoveSeries(seriesSlug: string) {
+  if (activeDownload.value) return;
   await removeSeriesOffline(seriesSlug);
   await refresh();
 }
 
-async function handleDownloadUnit(unit: UnitSummary) {
-  if (activeDownloadKey.value) return;
-  activeDownloadKey.value = unit.id;
-  notice.value = null;
-  progressMap.value = { ...progressMap.value, [unit.id]: 0.05 };
-  try {
-    await downloadUnitOffline(unit.seriesSlug, unit.slug, (f) => {
-      progressMap.value = { ...progressMap.value, [unit.id]: f };
-    });
-    await refresh();
-  } catch {
-    notice.value = "downloadError";
-  } finally {
-    const next = { ...progressMap.value };
-    delete next[unit.id];
-    progressMap.value = next;
-    activeDownloadKey.value = null;
-  }
-}
-
 async function handleRemoveUnit(unitId: string) {
+  if (activeDownload.value) return;
   await removeUnitOffline(unitId);
   await refresh();
 }
@@ -156,8 +113,9 @@ async function handleSyncNow() {
   }
 }
 
-onMounted(() => {
-  void refresh();
+onMounted(async () => {
+  library.value = await loadLibrary().catch(() => null);
+  await refresh();
 });
 </script>
 
@@ -183,11 +141,13 @@ onMounted(() => {
 
     <div v-if="notice !== null" class="notice" role="status">
       {{
-        notice === "downloadError"
+        typeof notice === "string"
           ? t(notice)
-          : notice
-            ? t("synced", { count: notice })
-            : t("upToDate")
+          : pendingCount
+            ? t("pendingSync", { count: pendingCount })
+            : notice
+              ? t("synced", { count: notice })
+              : t("upToDate")
       }}
     </div>
 
@@ -221,11 +181,29 @@ onMounted(() => {
     <section class="list-section" aria-labelledby="cached-list-heading">
       <h2 id="cached-list-heading">{{ t("manage") }}</h2>
 
-      <div v-if="!library || library.series.length === 0" class="empty-state">
+      <ul v-if="orphans.length" class="unit-list">
+        <li
+          v-for="unit in orphans"
+          :key="unit.unitId"
+          class="unit-row"
+          :data-cache-unit="unit.unitId"
+        >
+          <span>{{ unit.seriesTitle }} · {{ unit.unitTitle }}</span>
+          <button
+            type="button"
+            class="btn-danger"
+            :disabled="activeDownload !== null"
+            @click="handleRemoveUnit(unit.unitId)"
+          >
+            {{ t("remove") }}
+          </button>
+        </li>
+      </ul>
+      <div v-if="!library?.series.length && !orphans.length" class="empty-state">
         {{ t("emptyLibrary") }}
       </div>
 
-      <div v-else class="series-groups">
+      <div v-if="library" class="series-groups">
         <article
           v-for="series in library.series"
           :key="series.slug"
@@ -257,11 +235,11 @@ onMounted(() => {
                 v-if="seriesOfflineCount(series) < series.units.length"
                 type="button"
                 class="btn-primary"
-                :disabled="activeDownloadKey !== null"
-                @click="handleDownloadSeries(series)"
+                :disabled="activeDownload !== null"
+                @click="download(series)"
               >
-                <template v-if="progressMap[`series:${series.slug}`] !== undefined">
-                  {{ Math.round(progressMap[`series:${series.slug}`] * 100) }}%
+                <template v-if="activeDownload?.key === `series:${series.slug}`">
+                  {{ Math.round(activeDownload.fraction * 100) }}%
                 </template>
                 <template v-else>{{ t("downloadAll") }}</template>
               </button>
@@ -269,6 +247,7 @@ onMounted(() => {
                 v-if="seriesOfflineCount(series) > 0"
                 type="button"
                 class="btn-danger"
+                :disabled="activeDownload !== null"
                 @click="handleRemoveSeries(series.slug)"
               >
                 {{ t("removeSeries") }}
@@ -305,15 +284,21 @@ onMounted(() => {
                 <button
                   v-if="!offlineById.has(unit.id)"
                   type="button"
-                  :disabled="activeDownloadKey !== null"
-                  @click="handleDownloadUnit(unit)"
+                  :disabled="activeDownload !== null"
+                  @click="download(series, unit)"
                 >
-                  <template v-if="progressMap[unit.id] !== undefined">
-                    {{ Math.round(progressMap[unit.id] * 100) }}%
+                  <template v-if="activeDownload?.key === unit.id">
+                    {{ Math.round(activeDownload.fraction * 100) }}%
                   </template>
                   <template v-else>{{ t("download") }}</template>
                 </button>
-                <button v-else type="button" class="btn-danger" @click="handleRemoveUnit(unit.id)">
+                <button
+                  v-else
+                  type="button"
+                  class="btn-danger"
+                  :disabled="activeDownload !== null"
+                  @click="handleRemoveUnit(unit.id)"
+                >
                   {{ t("remove") }}
                 </button>
               </div>

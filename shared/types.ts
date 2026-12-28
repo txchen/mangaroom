@@ -68,7 +68,14 @@ export type ReadingMode = SyncReadingMode | "vertical";
 export type SyncReadingMode = "auto" | "single" | "double";
 export type ResolvedReadingMode = "single" | "double" | "vertical";
 export type ReadingDirection = "rtl" | "ltr";
-export type TapZonePreset = "right-left" | "l-shape" | "kindle" | "disabled";
+export type CropMode = "off" | "auto" | "aggressive" | "manual";
+export type TapZonePreset =
+  | "right-hand"
+  | "left-hand"
+  | "right-left"
+  | "l-shape"
+  | "kindle"
+  | "disabled";
 export type ReaderTheme = "black" | "dark" | "white";
 export type FitMode = "contain" | "height" | "width";
 export type SplitHalf = "left" | "right";
@@ -85,7 +92,14 @@ export interface ReadingProgress {
   updatedAt: string;
 }
 
+export interface ProgressState {
+  volumeId: string;
+  revision: number;
+  progress: ReadingProgress | null;
+}
+
 export interface ProgressUpdateInput {
+  baseRevision: number;
   pageIndex: number;
   totalPages: number;
   readingMode: SyncReadingMode;
@@ -110,11 +124,11 @@ export interface UnitSummary {
   manifestPath: string;
   updatedAt: string;
   progress: ReadingProgress | null;
+  revision: number;
 }
 
-export type VolumeSummary = UnitSummary;
-
 export interface SeriesSummary extends SeriesMetadata {
+  isFavorite?: boolean;
   slug: string;
   title: string;
   author: string;

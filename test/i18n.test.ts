@@ -40,11 +40,13 @@ describe("UI languages", () => {
     setLocale("en");
     expect(store.get("mangaroom:locale:v1")).toBe("en");
     expect(loadLocale()).toBe("en");
+    expect(t("dismissZones")).toBe("Tap anywhere to close");
     expect(t("seriesCount", { count: 0 })).toBe("0 series");
     expect(formatUnitCount("chapter", 1)).toBe("1 Chapter");
     expect(t("nextTitle", { title: "$& {count}" })).toBe("Next: $& {count}");
     toggleLocale();
     expect(loadLocale()).toBe("zh-CN");
+    expect(t("dismissZones")).toBe("轻点任意位置关闭");
     expect(t("seriesCount", { count: 3 })).toBe("3 部作品");
     expect(formatUnitCount("volume", 3)).toBe("3 卷");
     expect(formatPageProgress(2, 10)).toBe("第 2 / 10 页");

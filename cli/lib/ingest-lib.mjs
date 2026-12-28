@@ -210,8 +210,7 @@ export function stabilizeUnitCropBoxes(pages) {
 export async function splitDoublePageImage(inputBuffer) {
   const oriented = sharp(inputBuffer, { failOn: "none" }).rotate();
   const meta = await oriented.metadata();
-  const width = meta.width ?? 0;
-  const height = meta.height ?? 0;
+  const { width, height } = meta.autoOrient;
   if (width <= 0 || height <= 0 || width <= height * SPREAD_ASPECT_RATIO) {
     return [inputBuffer];
   }
@@ -414,16 +413,40 @@ export function buildSeriesPacks(encodedPages, options = {}) {
   return { packs: [...packs.values()], pageLocations: builder.pageLocations };
 }
 
-/** Backwards-compatible alias for unit tests. */
-export const buildPacks = buildSeriesPacks;
-
-export function extractPageFromPack(packBuffer, offset, length) {
-  if (offset < 0 || length < 0 || offset + length > packBuffer.length) {
-    throw new RangeError(
-      `Invalid slice [${offset}, ${offset + length}) for pack of ${packBuffer.length} bytes`,
-    );
+async function resolveDestination(dir) {
+  try {
+    return await fs.realpath(dir);
+  } catch (err) {
+    if (err.code !== "ENOENT" || dir === path.dirname(dir)) throw err;
+    // Do not treat a dangling symlink as a directory we can safely create.
+    if (
+      await fs.lstat(dir).catch((error) => {
+        if (error.code !== "ENOENT") throw error;
+      })
+    )
+      throw err;
+    return path.join(await resolveDestination(path.dirname(dir)), path.basename(dir));
   }
-  return packBuffer.subarray(offset, offset + length);
+}
+
+export async function checkPublishPaths(input, destination) {
+  if (!input) return;
+  const source = path.resolve(input);
+  const output = path.resolve(destination);
+  const contains = (parent, child) => {
+    const rel = path.relative(parent, child);
+    return !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep);
+  };
+  const realSource = await resolveDestination(source);
+  const realOutput = await resolveDestination(output);
+  if (
+    contains(source, output) ||
+    contains(output, source) ||
+    contains(realSource, realOutput) ||
+    contains(realOutput, realSource)
+  ) {
+    throw new Error(`Input and publish destination overlap: ${source} and ${output}`);
+  }
 }
 
 function seriesMetadata(source) {
@@ -462,7 +485,46 @@ export function withUnitKinds(manifest) {
   return { ...manifest, units, unitKind: seriesUnitKind(units) };
 }
 
+function selectUnits(units, baseUnits, removeUnits, replaceUnit) {
+  const removed = new Set(removeUnits);
+  for (const slug of removed) {
+    if (!baseUnits.some((u) => u.slug === slug)) throw new Error("Unknown removal unit: " + slug);
+  }
+  const target = baseUnits.find((u) => u.slug === replaceUnit);
+  if (replaceUnit !== undefined && !target)
+    throw new Error(`Unknown replacement unit: ${replaceUnit}`);
+  if (target && !units.some((u) => u.slug === replaceUnit)) {
+    throw new Error(`Replacement unit not found in source: ${replaceUnit}`);
+  }
+
+  const existingSlugs = new Set(baseUnits.map((u) => u.slug));
+  const existingHashes = new Set(baseUnits.map((u) => u.sourceHash).filter(Boolean));
+
+  const unitsToEncode = [];
+  const skippedUnits = [];
+  for (const unit of units) {
+    const skip = target
+      ? unit.slug !== replaceUnit
+      : existingSlugs.has(unit.slug) || (unit.sourceHash && existingHashes.has(unit.sourceHash));
+    if (skip) {
+      skippedUnits.push(unit);
+    } else {
+      unitsToEncode.push(unit);
+    }
+  }
+
+  if (units.length && !unitsToEncode.length)
+    throw new Error(
+      "No new units to append; use --replace-unit for corrections or omit the source for removal only",
+    );
+  const retained = baseUnits.filter((u) => u !== target && !removed.has(u.slug));
+  if (!retained.length && !unitsToEncode.length)
+    throw new Error("Use remove to delete a whole series");
+  return { removed, target, retained, unitsToEncode, skippedUnits };
+}
+
 export async function ingestSeries({
+  dryRun = false,
   input,
   sourceScan,
   seriesSlug,
@@ -495,14 +557,6 @@ export async function ingestSeries({
     if (baseManifest.version !== 1) throw new Error("Expected a v1 base manifest");
     baseManifest = withUnitKinds(baseManifest);
   }
-  const removed = new Set(removeUnits);
-  const baseUnits = baseManifest?.units ?? [];
-  for (const slug of removed) {
-    if (!baseUnits.some((u) => u.slug === slug)) throw new Error("Unknown removal unit: " + slug);
-  }
-  const target = baseManifest?.units.find((u) => u.slug === replaceUnit);
-  if (replaceUnit !== undefined && !target)
-    throw new Error(`Unknown replacement unit: ${replaceUnit}`);
   const scan =
     sourceScan ??
     (input
@@ -511,44 +565,32 @@ export async function ingestSeries({
           title,
           author,
           description,
-          unitKind: unitKind ?? target?.kind,
+          unitKind: unitKind ?? baseManifest?.units.find((u) => u.slug === replaceUnit)?.kind,
         })
       : { units: [] });
 
   const effectiveSlug = baseManifest?.seriesSlug ?? scan.seriesSlug;
   const incremental = Boolean(baseManifest);
-  if (target && !scan.units.some((u) => u.slug === replaceUnit)) {
-    throw new Error(`Replacement unit not found in source: ${replaceUnit}`);
+  const baseUnits = baseManifest?.units ?? [];
+  const { removed, target, retained, unitsToEncode, skippedUnits } = selectUnits(
+    scan.units,
+    baseUnits,
+    removeUnits,
+    replaceUnit,
+  );
+  const seriesDir = path.join(outRoot, effectiveSlug);
+  await checkPublishPaths(input, seriesDir);
+  if (!input && sourceScan) {
+    for (const unit of sourceScan.units) await checkPublishPaths(unit.sourcePath, seriesDir);
   }
+  if (dryRun) return { addedUnits: unitsToEncode, skippedUnits };
 
-  const existingSlugs = new Set(baseUnits.map((u) => u.slug));
-  const existingHashes = new Set(baseUnits.map((u) => u.sourceHash).filter(Boolean));
-
-  const unitsToEncode = [];
-  const skippedUnits = [];
-  for (const unit of scan.units) {
-    const skip = target
-      ? unit.slug !== replaceUnit
-      : existingSlugs.has(unit.slug) || (unit.sourceHash && existingHashes.has(unit.sourceHash));
-    if (skip) {
-      skippedUnits.push(unit);
-    } else {
-      unitsToEncode.push(unit);
-    }
-  }
-
-  if (removed.size && input && !unitsToEncode.length)
-    throw new Error("No new units to append; omit the source for removal only");
-  const retained = baseUnits.filter((u) => u !== target && !removed.has(u.slug));
-  if (!retained.length && !unitsToEncode.length)
-    throw new Error("Use remove to delete a whole series");
   const maxOrder = Math.max(...baseUnits.map((u) => u.sortOrder));
   const continueOrder =
     incremental &&
     !target &&
     unitsToEncode.some((unit) => unit.kind !== baseManifest.unitKind || unit.sortOrder <= maxOrder);
   const builder = createPackBuilder(maxPackBytes);
-  const seriesDir = path.join(outRoot, effectiveSlug);
   if (!incremental) {
     await fs.rm(seriesDir, { recursive: true, force: true });
   }

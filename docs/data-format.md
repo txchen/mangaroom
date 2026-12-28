@@ -2,7 +2,7 @@
 
 A **series** is one title. A **unit** is one readable volume or chapter. A **page** is one complete encoded image. A **pack** is a file containing page bytes. The series manifest maps logical pages to byte ranges. A unit is a reading boundary, not necessarily a file boundary.
 
-The public types live in `shared/types.ts`. The writer is `cli/lib/ingest-lib.mjs`. The browser reads the same manifest online and offline. You do not need D1 or the application to extract pages from a saved series directory.
+The source checkout defines manifest and API types in `shared/types.ts`; that file is not shipped. The npm package exports configuration types through `mangaroom/config` (`config/index.d.ts`). The writer is `cli/lib/ingest-lib.mjs`. The browser reads the same manifest online and offline. You do not need D1 or the application to extract pages from a saved series directory.
 
 ## Why packs
 
@@ -224,40 +224,56 @@ The first valid slice wins. The loader checks the partial length and, when suppl
 
 ### One store for streaming and downloads
 
-- The reader keeps a two-pack least-recently-used (LRU) cache in RAM and up to 48 decoded-page object URLs. It can prefetch the next pack within six pages of a pack boundary.
+- The reader keeps a two-pack least-recently-used (LRU) cache in RAM. The page object URL cache has a weighted budget of 48: pages of at least 4,000,000 pixels cost 6 each; other pages cost 1. Active pages are exempt from eviction. It can prefetch the next pack within six pages of a pack boundary.
 - The persistent store prefers the Origin Private File System (OPFS) and falls back to the Cache API. Both online reads and downloads use the same key, `<seriesSlug>/<packFile>`. A local hit uses `Blob.slice(offset, offset + length, mime)` without a pack request.
 - IndexedDB `cached_packs` tracks size, backend and last use. `offline_manifests` stores the series snapshot; `offline_units` lists each saved unit's `packFiles`. Reference counting is derived from those lists. Removing one chapter does not delete another chapter's shared pack.
-- Active downloads pin their packs before final offline records exist. Automatic eviction trims only unpinned packs, oldest first, to a 64 MiB budget. Browser storage quotas still apply. Offline records are snapshots; refresh downloads after republishing changed units.
+- Downloads, removals and eviction checks use a per-series Web Lock. When a new manifest changes a saved unit’s page slices, remove the saved series before downloading the new edition. Automatic eviction trims only unpinned packs, oldest first, to a 64 MiB budget. Browser storage quotas still apply. Offline records are snapshots; refresh downloads after republishing changed units.
 - The service worker caches the app shell. It rejects unusable responses and uses manual redirects so an Access sign-in page cannot replace cached code. `/?reauth` bypasses the shell for sign-in.
 
 ## D1 and state ownership
 
-The idempotent `migrations/0001_init.sql` creates the three application tables and indexes. The deploy runner also maintains its migration ledger. D1 stores no image data.
+The idempotent migrations `0001_init.sql`, `0003_favorites.sql` and `0004_progress_resets.sql` create the application tables and indexes. The deploy runner also maintains its migration ledger. D1 stores no image data.
 
 ```text
+series.slug  1 ---- *  user_favorites.series_slug   PK (user_email, series_slug)
 series.slug  1 ---- *  volumes.series_slug
-                       volumes.id  1 ---- *  reading_progress.volume_id
+volumes.id   1 ---- *  reading_progress.volume_id   PK (user_email, volume_id)
+volumes.id   1 ---- *  progress_resets.volume_id    PK (user_email, volume_id)
 ```
 
 | Table | Key and columns |
 | --- | --- |
 | `series` | Primary key `slug`. `title`, `author`, `description`, `original_title`, `status`, `tags_json` (serialized string array), `default_direction`, `default_layout`, `bangumi_id`; `cover_path`, `manifest_path`, `asset_shard` (default `a`), `unit_kind`, `unit_count`, `page_count`, `total_bytes`, `updated_at`. |
 | `volumes` | One row per **unit**, including chapters. Primary key `id`; unique `(series_slug, slug)`. `title`, `unit_kind`, `volume_number` (real display number), `sort_order`, `start_page`, `page_count`, `total_bytes` (sum of page lengths), `cover_path`, `manifest_path`, `updated_at`. Indexed by series and sort order. |
-| `reading_progress` | Primary key `(user_email, volume_id)`. `page_index`, `total_pages`, `reading_mode`, `spread_offset`, `crop_margins`, `version`, `updated_at`. Flags use 0/1. Indexed by user and most recent update. Both foreign keys in the diagram cascade on deletion. |
+| `reading_progress` | Primary key `(user_email, volume_id)`. `page_index`, `total_pages`, `reading_mode`, `spread_offset`, `crop_margins`, `version`, `updated_at`. Flags use 0/1. Indexed by user and most recent update. All four foreign keys in the diagram cascade on deletion. |
+| `user_favorites` | Primary key `(user_email, series_slug)`, indexed by user and descending `created_at`. Deleting a series cascades to its favorites. |
+| `progress_resets` | Last manual reset revision for each `(user_email, volume_id)`. Deleting the volume cascades to this table. |
 | `_mangaroom_migrations` | Created by `deploy --migrate`. Primary key `name` identifies the SQL file. `applied_at` records its first application. Reapplying the schema does not reset catalog, progress or timestamps. |
 
-`GET /api/me` returns the authenticated identity. `GET /api/library` returns the user, series with ordered units and the user's continue-reading items. `GET /api/series/<slug>` returns one series with progress. In unit summaries, `volumeNumber` means `number` and `unitKind` means `kind` for both kinds.
+`GET /api/me` returns the authenticated identity. `GET /api/library` returns the user, series with ordered units and the user's most recent unfinished unit per series, newest first. `GET /api/series/<slug>` returns one series with progress. In unit summaries, `volumeNumber` means `number` and `unitKind` means `kind` for both kinds.
 
-`GET` and `PUT /api/volumes/<encoded-id>/progress` address one unit, e.g. `harbor%2Fch-01`. A PUT supplies `pageIndex`, `totalPages`, `readingMode`, `spreadOffset`, `cropMargins` and a positive integer `version`. The Worker clamps the page to the supplied nonempty range and stamps the server time. An update must have a **higher** version than the stored row. The SQL upsert enforces this even across competing writers. The response includes `applied`, `stale` and the current `progress`. A stale client must use the returned version, not its wall clock.
+Both series responses include `isFavorite`. `PUT /api/series/<slug>/favorite` accepts `{ favorite: boolean }`. `POST /api/series/<slug>/progress` accepts JSON `{ action: "mark-read" | "clear", volumeId?: string }`. Omit `volumeId` for a series-wide edit. `DELETE /api/volumes/<encoded-id>/progress` clears one unit. Both return `{ changes: [{ volumeId, revision, progress }] }` and increment the affected revisions even when no progress existed. All operations are scoped to the authenticated reader.
+
+### Progress conflicts and sync
+
+`GET` and `PUT /api/volumes/<encoded-id>/progress` address one unit, e.g. `harbor%2Fch-01`. A PUT supplies `pageIndex`, `totalPages`, `readingMode`, `spreadOffset`, `cropMargins`, a positive integer `version` and the `baseRevision` observed on the unit summary or progress GET (initially zero).
+
+- A clear or mark-read increments the reader's unit revision in `progress_resets` in the same D1 batch as the progress change. A clear deletes the progress row but keeps this boundary. A queued write must match the current revision, even if its version or timestamp is newer.
+- Within that revision, the SQL upsert accepts only a **higher** version than the stored row. The Worker clamps the page to the supplied nonempty range and stamps server time. The response includes `applied`, `stale`, `revision` and the current `progress` (null after a clear). The client reconciles stale writes with server state rather than replaying them across a reset. Missing units return 404.
+- The reader saves changes to IndexedDB after a 180 ms debounce. It attempts cloud sync after 20 seconds idle or at most 60 seconds of continuous changes, and flushes on the last page, unit switch, reader close, document hide or `pagehide`. Offline changes stay queued for the verified reader.
+
+### State ownership
 
 | Owner | State and restore behavior |
 | --- | --- |
 | D1, per reader and unit | Resume `pageIndex` and `spreadOffset`; `version`, `totalPages` and `updatedAt` coordinate updates. Unit removal deletes its progress, not a sibling's. |
 | Device `localStorage` | Layout, webtoon mode, direction, fit, app and reader themes, tap zones, crop, split spreads, corner indicator, transition card, wake lock and language. Device overrides win over series defaults. Progress carries `readingMode` and `cropMargins` snapshots, but the reader never imports them as device preferences. |
-| Device IndexedDB | Cached catalog, local progress, pending offline writes, manifests and pack references. Reconnection retries queued progress. |
+| Device IndexedDB | Catalog snapshots, local progress and pending writes are keyed by reader email. Reconnection verifies the reader before retrying their writes. Downloads and device preferences are shared. |
 | Device OPFS or Cache API | Pack bytes, downloaded covers and manifest copies. These are not a backup. |
 
 ## Engine, private instance and export
+
+Offline use trusts the last reader on an unlocked browser profile. Use separate profiles to isolate downloaded books. Online writes include the expected reader for a mismatch check; only the authenticated identity selects the D1 account.
 
 The engine supplies code and format definitions. The private instance supplies `cloudflare.config.ts`, `cfbox.json`, `instance.json`, the editable library and the complete asset ledger. Do not put production bindings, credentials, ledgers or source books in the engine.
 

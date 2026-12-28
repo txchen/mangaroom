@@ -1,7 +1,7 @@
 import type {
   LibraryResponse,
   ProgressUpdateInput,
-  ReadingProgress,
+  ProgressState,
   SeriesDetailResponse,
   SeriesManifest,
 } from "../../shared/types.ts";
@@ -13,6 +13,54 @@ export class AuthExpiredError extends Error {
   }
 }
 
+export class NetworkError extends Error {}
+
+const readerKey = "mangaroom:reader";
+let reader = typeof window === "undefined" ? null : localStorage.getItem(readerKey);
+let verified = false;
+let expired = false;
+
+export function readerEmail() {
+  return reader;
+}
+
+export function verifiedReader() {
+  return verified && reader && localStorage.getItem(readerKey) === reader ? reader : null;
+}
+
+export function acceptReader(email: string) {
+  if (expired || !email) throw new AuthExpiredError();
+  if (reader !== localStorage.getItem(readerKey)) {
+    location.reload();
+    throw new AuthExpiredError();
+  }
+  localStorage.setItem(readerKey, email);
+  if (reader && reader !== email) {
+    verified = false;
+    location.reload();
+    throw new AuthExpiredError();
+  }
+  reader = email;
+  verified = true;
+}
+
+export function watchReader() {
+  const check = () => {
+    if (localStorage.getItem(readerKey) !== reader) location.reload();
+  };
+  window.addEventListener("storage", check);
+  window.addEventListener("pageshow", check);
+  window.addEventListener("offline", () => {
+    verified = false;
+  });
+}
+
+function readerHeaders() {
+  const email = verifiedReader();
+  if (!email) throw new AuthExpiredError();
+  return { "X-MangaRoom-Reader": encodeURIComponent(email), "Content-Type": "application/json" };
+}
+
 type AuthExpiredListener = () => void;
 const authListeners = new Set<AuthExpiredListener>();
 
@@ -22,6 +70,10 @@ export function onAuthExpired(listener: AuthExpiredListener): () => void {
 }
 
 export function emitAuthExpired(): void {
+  expired = true;
+  verified = false;
+  if (reader === localStorage.getItem(readerKey)) localStorage.removeItem(readerKey);
+  reader = null;
   for (const listener of authListeners) {
     listener();
   }
@@ -32,6 +84,8 @@ async function apiFetch(input: string, init: RequestInit = {}): Promise<Response
     credentials: "same-origin",
     redirect: "manual",
     ...init,
+  }).catch(() => {
+    throw new NetworkError("Network unavailable");
   });
 
   if (
@@ -63,37 +117,69 @@ export async function fetchSeriesDetail(slug: string): Promise<SeriesDetailRespo
   return res.json() as Promise<SeriesDetailResponse>;
 }
 
-export async function fetchVolumeProgress(volumeId: string): Promise<ReadingProgress | null> {
-  const res = await apiFetch(`/api/volumes/${encodeURIComponent(volumeId)}/progress`);
-  if (!res.ok) {
-    throw new Error(`Failed to load progress (${res.status})`);
-  }
-  const data = (await res.json()) as { progress: ReadingProgress | null };
-  return data.progress;
+export async function fetchReader(): Promise<string> {
+  const res = await apiFetch("/api/me");
+  if (!res.ok) throw new Error("Failed to identify reader");
+  return (await res.json()).email;
+}
+
+export async function fetchVolumeProgress(volumeId: string): Promise<ProgressState> {
+  const res = await apiFetch(`/api/volumes/${encodeURIComponent(volumeId)}/progress`, {
+    headers: readerHeaders(),
+  });
+  if (!res.ok) throw new Error(`Failed to load progress (${res.status})`);
+  return res.json();
 }
 
 export async function putVolumeProgress(
   volumeId: string,
   payload: ProgressUpdateInput,
-): Promise<{ applied: boolean; stale: boolean; progress: ReadingProgress | null }> {
+): Promise<(ProgressState & { applied: boolean; stale: boolean }) | null> {
   const res = await apiFetch(`/api/volumes/${encodeURIComponent(volumeId)}/progress`, {
     method: "PUT",
     keepalive: true,
-    headers: { "Content-Type": "application/json" },
+    headers: readerHeaders(),
     body: JSON.stringify(payload),
   });
-  if (!res.ok) {
-    throw new Error(`Failed to save progress (${res.status})`);
-  }
-  return res.json() as Promise<{
-    applied: boolean;
-    stale: boolean;
-    progress: ReadingProgress | null;
-  }>;
+  if (res.status === 404 && (await res.json()).error === "Volume not found") return null;
+  if (!res.ok) throw new Error(`Failed to save progress (${res.status})`);
+  return res.json();
+}
+
+async function mutate<T>(
+  path: string,
+  method: "PUT" | "POST" | "DELETE",
+  body?: object,
+): Promise<T> {
+  const res = await apiFetch(path, {
+    method,
+    headers: readerHeaders(),
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`Failed to update library (${res.status})`);
+  return res.json();
+}
+
+export function setFavorite(slug: string, favorite: boolean) {
+  return mutate<{ favorite: boolean }>(`/api/series/${encodeURIComponent(slug)}/favorite`, "PUT", {
+    favorite,
+  });
+}
+
+export function updateSeriesProgress(
+  slug: string,
+  action: "mark-read" | "clear",
+  volumeId?: string,
+) {
+  return mutate<{ changes: ProgressState[] }>(
+    `/api/series/${encodeURIComponent(slug)}/progress`,
+    "POST",
+    { action, volumeId },
+  );
 }
 
 export async function fetchSeriesManifest(manifestPath: string): Promise<SeriesManifest> {
-  const res = await apiFetch(manifestPath, {cache: "no-cache"});
+  const res = await apiFetch(manifestPath, { cache: "no-cache" });
   if (!res.ok) {
     throw new Error(`Failed to load series manifest (${res.status})`);
   }

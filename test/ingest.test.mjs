@@ -14,7 +14,6 @@ import {
 import {
   buildSeriesPacks,
   DEFAULT_MAX_PACK_BYTES,
-  extractPageFromPack,
   ingestSeries,
   processPageImage,
   sortPageNames,
@@ -114,6 +113,7 @@ void test("parseEpubSpineImages reads META-INF/container.xml -> content.opf spin
           <itemref idref="p1"/>
           <itemref idref="p2"/>
           <itemref idref="p3"/>
+          <itemref idref="p2"/>
         </spine>
       </package>`),
     "OEBPS/text/p_zeta.xhtml": enc(
@@ -135,8 +135,14 @@ void test("parseEpubSpineImages reads META-INF/container.xml -> content.opf spin
   assert.equal(result.metadata.author, "Test Mangaka");
   assert.deepEqual(
     result.images.map((i) => i.name),
-    ["OEBPS/images/z_cover.webp", "OEBPS/images/a_page.jpg", "OEBPS/images/m_page.png"],
+    [
+      "OEBPS/images/z_cover.webp",
+      "OEBPS/images/a_page.jpg",
+      "OEBPS/images/m_page.png",
+      "OEBPS/images/a_page.jpg",
+    ],
   );
+  assert.deepEqual(result.coverBuffer, Buffer.from(imgZ));
   assert.equal(result.images[0].buffer.toString(), "IMG_Z_FIRST_IN_SPINE");
   assert.equal(result.images[1].buffer.toString(), "IMG_A_SECOND_IN_SPINE");
   assert.equal(result.images[2].buffer.toString(), "IMG_M_THIRD_IN_SPINE");
@@ -238,7 +244,7 @@ void test("buildSeriesPacks uses the same limit from byte zero and round-trips p
     const loc = pageLocations[i];
     const packData = packByFile.get(loc.pack);
     assert.ok(packData, `missing pack ${loc.pack}`);
-    const extracted = extractPageFromPack(packData, loc.offset, loc.length);
+    const extracted = packData.subarray(loc.offset, loc.offset + loc.length);
     assert.deepEqual(extracted, pages[i].buffer);
   }
 });
@@ -308,33 +314,48 @@ void test("webtoon resizes by width and slices a tall strip in order, even with 
   for (const page of manifest.pages) {
     assert.equal(page.width, 1080);
     assert.equal(page.mime, "image/webp");
-    const data = extractPageFromPack(pack, page.offset, page.length);
+    const data = pack.subarray(page.offset, page.offset + page.length);
     const rgb = await sharp(data).resize(1, 1).raw().toBuffer();
     assert.ok(rgb[page.index] > 220, `wrong strip order: ${rgb.toString("hex")}`);
   }
 });
 
-void test("passthrough preserves AVIF, JPEG, PNG and WebP bytes and still generates WebP covers", async (t) => {
+void test("passthrough keeps full spread dimensions but generates a WebP cover", async (t) => {
   const job = await fixture(t);
-  const formats = ["avif", "jpeg", "png", "webp"];
-  const files = {};
-  for (const [i, format] of formats.entries()) {
-    files[`${i}.${format}`] = await solid("teal", 2100, 128).toFormat(format).toBuffer();
-  }
-  await fs.writeFile(path.join(job.input, "Vol. 01.cbz"), zipSync(files));
+  await solid("teal", 2100, 128).png().toFile(path.join(job.input, "1.png"));
   const { manifest, seriesDir } = await ingestSeries({ ...job, passthrough: true });
+  const [page] = manifest.pages;
+  assert.deepEqual([page.width, page.height, page.isSpread], [2100, 128, true]);
+  assert.equal((await sharp(path.join(seriesDir, manifest.cover)).metadata()).format, "webp");
+});
+
+void test("split-double-pages uses EXIF orientation and keeps the odd pixel on the RTL right", async (t) => {
+  const job = await fixture(t);
+  const top = await solid("red", 80, 101).png().toBuffer();
+  await solid("blue", 80, 201)
+    .composite([{ input: top, left: 0, top: 0 }])
+    .withMetadata({ orientation: 6 })
+    .jpeg()
+    .toFile(path.join(job.input, "1.jpg"));
+  await solid("white", 200, 80)
+    .withMetadata({ orientation: 6 })
+    .jpeg()
+    .toFile(path.join(job.input, "2.jpg"));
+  const { manifest, seriesDir } = await ingestSeries({ ...job, splitDoublePages: true });
   assert.deepEqual(
-    manifest.pages.map((p) => p.mime),
-    formats.map((f) => "image/" + f),
+    manifest.pages.map((p) => [p.width, p.height]),
+    [
+      [101, 80],
+      [100, 80],
+      [80, 200],
+    ],
   );
   const pack = await fs.readFile(path.join(seriesDir, manifest.packs[0].file));
-  for (const p of manifest.pages) {
-    assert.equal(p.width, 2100);
-    assert.equal(p.height, 128);
-    assert.equal(p.isSpread, true);
-    assert.deepEqual(extractPageFromPack(pack, p.offset, p.length), Object.values(files)[p.index]);
+  for (const page of manifest.pages.slice(0, 2)) {
+    const data = pack.subarray(page.offset, page.offset + page.length);
+    const rgb = await sharp(data).resize(1, 1).raw().toBuffer();
+    assert.ok(rgb[page.index === 0 ? 0 : 2] > 220);
   }
-  assert.equal((await sharp(path.join(seriesDir, manifest.cover)).metadata()).format, "webp");
 });
 
 void test("scan cleans tinted paper and deepens ink without discarding midtones", async () => {

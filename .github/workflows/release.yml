@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to publish (for example v0.1.1)
+        description: Release tag to publish (for example v0.2.0)
         required: true
         type: string
       dry_run:
@@ -76,7 +76,7 @@ jobs:
         run: npm run build:pkg
 
       - if: inputs.dry_run
-        run: npm pack --dry-run
+        run: npm pack --dry-run --ignore-scripts
 
       - name: Check npm Trusted Publishing
         if: inputs.dry_run
@@ -97,4 +97,4 @@ jobs:
           fi
 
       - if: steps.version.outputs.published != 'true' && !inputs.dry_run
-        run: npm publish --access public
+        run: npm publish --access public --ignore-scripts

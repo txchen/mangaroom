@@ -2,6 +2,8 @@
 import { useI18n } from "../lib/i18n.ts";
 import { computed } from "vue";
 import type { FitMode, PageEntry, SplitHalf } from "../../shared/types.ts";
+import { pageCrop, pairedCrop, splitCrop, type CropSettings } from "../lib/crop.ts";
+import PageImage from "./PageImage.vue";
 
 const { t } = useI18n();
 
@@ -9,66 +11,26 @@ const props = defineProps<{
   page: PageEntry;
   displayIndex?: number;
   imageUrl?: string;
-  loading?: boolean;
   error?: string;
-  cropMargins: boolean;
+  crop: CropSettings;
   fitMode: FitMode;
   stageWidth: number;
   stageHeight: number;
-  slotColumns: 1 | 2;
+  facing?: PageEntry;
   align?: "left" | "right" | "center";
   splitHalf?: SplitHalf;
 }>();
 
 const visibleIndex = computed(() => props.displayIndex ?? props.page.index);
 
-function clamp(n: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, n));
-}
-
-const activeRegion = computed(() => {
-  const baseX0 = props.cropMargins ? clamp(props.page.cropBox.x, 0, 1) : 0;
-  const baseY0 = props.cropMargins ? clamp(props.page.cropBox.y, 0, 1) : 0;
-  const baseX1 = props.cropMargins
-    ? clamp(props.page.cropBox.x + props.page.cropBox.w, baseX0, 1)
-    : 1;
-  const baseY1 = props.cropMargins
-    ? clamp(props.page.cropBox.y + props.page.cropBox.h, baseY0, 1)
-    : 1;
-
-  let x0 = baseX0;
-  let x1 = baseX1;
-
-  if (props.splitHalf === "left") {
-    x0 = Math.max(baseX0, 0);
-    x1 = Math.min(baseX1, 0.5);
-    if (x1 - x0 < 0.05) {
-      x0 = 0;
-      x1 = 0.5;
-    }
-  } else if (props.splitHalf === "right") {
-    x0 = Math.max(baseX0, 0.5);
-    x1 = Math.min(baseX1, 1);
-    if (x1 - x0 < 0.05) {
-      x0 = 0.5;
-      x1 = 1;
-    }
-  }
-
-  const w = clamp(x1 - x0, 0.05, 1 - x0);
-  const h = clamp(baseY1 - baseY0, 0.05, 1 - baseY0);
-
-  const cropApplied =
-    props.cropMargins &&
-    (props.page.cropBox.w < 0.99 ||
-      props.page.cropBox.h < 0.99 ||
-      props.page.cropBox.x > 0.005 ||
-      props.page.cropBox.y > 0.005);
-
-  const subRegionApplied = w < 0.995 || h < 0.995 || x0 > 0.002 || baseY0 > 0.002;
-
-  return { x: x0, y: baseY0, w, h, cropApplied, subRegionApplied };
+const regions = computed(() => {
+  const own = pageCrop(props.page, props.crop);
+  if (!props.facing) return [own];
+  const other = pageCrop(props.facing, props.crop);
+  return props.align === "right" ? pairedCrop(own, other) : pairedCrop(other, own).reverse();
 });
+const region = computed(() => regions.value[0]);
+const activeRegion = computed(() => splitCrop(region.value, props.splitHalf));
 
 const frameDimensions = computed(() => {
   const region = activeRegion.value;
@@ -76,60 +38,44 @@ const frameDimensions = computed(() => {
   const effH = Math.max(1, props.page.height * region.h);
   const aspect = effW / effH;
 
-  const availW = Math.max(160, props.stageWidth / props.slotColumns);
-  const availH = Math.max(160, props.stageHeight);
+  const other = props.facing;
+  const otherAspect = other
+    ? (other.width * regions.value[1].w) / (other.height * regions.value[1].h)
+    : 0;
+  const availW = Math.max(1, props.stageWidth);
+  const availH = Math.max(1, props.stageHeight);
 
-  if (props.fitMode === "width") {
-    return { width: Math.round(availW), height: Math.round(availW / aspect) };
-  }
-  if (props.fitMode === "height") {
-    return { width: Math.round(availH * aspect), height: Math.round(availH) };
-  }
-
-  // contain
-  const scale = Math.min(availW / effW, availH / effH);
-  return {
-    width: Math.max(1, Math.round(effW * scale)),
-    height: Math.max(1, Math.round(effH * scale)),
-  };
+  const fittedHeight = availW / (aspect + otherAspect);
+  const height =
+    props.fitMode === "height"
+      ? availH
+      : props.fitMode === "width"
+        ? fittedHeight
+        : Math.min(fittedHeight, availH);
+  return { width: height * aspect, height };
 });
 
 const frameStyle = computed(() => ({
   width: `${frameDimensions.value.width}px`,
   height: `${frameDimensions.value.height}px`,
 }));
-
-const imageStyle = computed(() => {
-  const region = activeRegion.value;
-  if (!region.subRegionApplied) {
-    return {
-      width: "100%",
-      height: "100%",
-      left: "0%",
-      top: "0%",
-    };
-  }
-  return {
-    width: `${(100 / region.w).toFixed(4)}%`,
-    height: `${(100 / region.h).toFixed(4)}%`,
-    left: `${((-region.x / region.w) * 100).toFixed(4)}%`,
-    top: `${((-region.y / region.h) * 100).toFixed(4)}%`,
-  };
-});
 </script>
 
 <template>
   <div
     class="page-frame"
-    :class="`align-${align ?? 'center'}`"
     :style="frameStyle"
     :data-page-index="visibleIndex"
     :data-is-spread="page.isSpread ? 'true' : 'false'"
-    :data-cropped="activeRegion.cropApplied ? 'true' : 'false'"
+    :data-cropped="region.w < 1 || region.h < 1 ? 'true' : 'false'"
     :data-split-half="splitHalf ?? 'none'"
   >
-    <img
+    <PageImage
       v-if="imageUrl"
+      :page="page"
+      :mode="crop.cropMode"
+      :region="activeRegion"
+      :cover="visibleIndex === 0"
       :src="imageUrl"
       :alt="
         t(splitHalf === 'left' ? 'leftHalf' : splitHalf === 'right' ? 'rightHalf' : 'page', {
@@ -137,9 +83,6 @@ const imageStyle = computed(() => {
         })
       "
       class="page-image"
-      :style="imageStyle"
-      draggable="false"
-      decoding="async"
     />
     <div v-else-if="error" class="page-placeholder page-error" role="alert">
       <span>{{ t("pageError", { page: visibleIndex + 1 }) }}</span>
@@ -158,16 +101,6 @@ const imageStyle = computed(() => {
   flex-shrink: 0;
   user-select: none;
   -webkit-user-select: none;
-}
-
-.page-image {
-  position: absolute;
-  max-inline-size: none;
-  max-block-size: none;
-  object-fit: fill;
-  pointer-events: none;
-  user-select: none;
-  -webkit-user-drag: none;
 }
 
 .page-placeholder {

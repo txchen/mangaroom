@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { useI18n } from "../lib/i18n.ts";
-import { onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import PageImage from "./PageImage.vue";
+import { pageCrop, type CropSettings } from "../lib/crop.ts";
 import { RouterLink } from "vue-router";
 import { resolveTapZone } from "../lib/tap-zones.ts";
 import type {
@@ -20,7 +22,7 @@ const props = defineProps<{
   pageUrls: Record<number, string>;
   pageErrors: Record<number, string>;
   webtoonMode: boolean;
-  cropMargins: boolean;
+  crop: CropSettings;
   currentPageIndex: number;
   hudVisible: boolean;
   preset: TapZonePreset;
@@ -44,42 +46,15 @@ let observer: ResizeObserver;
 let scrollRaf = 0;
 let jumpTop: number | null = null;
 
-function clamp(n: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, n));
-}
-
-function pageCrop(page: PageEntry) {
-  if (!props.cropMargins) {
-    return { x: 0, y: 0, w: 1, h: 1, cropped: false };
-  }
-  const x = clamp(page.cropBox.x, 0, 1);
-  const y = clamp(page.cropBox.y, 0, 1);
-  const w = clamp(page.cropBox.w, 0.05, 1 - x);
-  const h = clamp(page.cropBox.h, 0.05, 1 - y);
-  const cropped = w < 0.99 || h < 0.99 || x > 0.005 || y > 0.005;
-  return { x, y, w, h, cropped };
-}
+const effectiveCrop = computed<CropSettings>(() =>
+  props.webtoonMode && props.crop.cropMode !== "manual"
+    ? { ...props.crop, cropMode: "off" }
+    : props.crop,
+);
 
 function pageBoxStyle(page: PageEntry) {
-  const c = pageCrop(page);
-  const effW = Math.max(1, page.width * c.w);
-  const effH = Math.max(1, page.height * c.h);
-  return {
-    aspectRatio: `${effW} / ${effH}`,
-  };
-}
-
-function pageImgStyle(page: PageEntry) {
-  const c = pageCrop(page);
-  if (!c.cropped) {
-    return { width: "100%", height: "100%", left: "0%", top: "0%" };
-  }
-  return {
-    width: `${(100 / c.w).toFixed(4)}%`,
-    height: `${(100 / c.h).toFixed(4)}%`,
-    left: `${((-c.x / c.w) * 100).toFixed(4)}%`,
-    top: `${((-c.y / c.h) * 100).toFixed(4)}%`,
-  };
+  const c = pageCrop(page, effectiveCrop.value);
+  return { aspectRatio: `${page.width * c.w} / ${page.height * c.h}` };
 }
 
 function inWindow(index: number) {
@@ -100,7 +75,9 @@ function pageAt(anchor: number) {
 function updateWindow() {
   const container = containerEl.value;
   if (!container || !items.length) return;
-  const start = Math.max(0, pageAt(container.scrollTop) - 2);
+  const index = pageAt(container.scrollTop);
+  anchor = pageAnchor(container, items[index]);
+  const start = Math.max(0, index - 2);
   const end = Math.min(items.length - 1, pageAt(container.scrollTop + container.clientHeight) + 2);
   if (first.value === start && last.value === end) return;
   first.value = start;
@@ -115,6 +92,10 @@ function updateActivePageFromScroll() {
   scrollRaf = 0;
   const container = containerEl.value;
   if (!container || !items.length) return;
+  if (anchor && anchor.width !== container.clientWidth) {
+    restoreAnchor();
+    return;
+  }
   const atEnd = container.scrollTop + container.clientHeight >= container.scrollHeight - 1;
   const index = atEnd
     ? items.length - 1
@@ -162,17 +143,51 @@ function scrollToPage(index: number) {
 
 defineExpose({ scrollToPage, scrollScreen });
 
+let anchor: ReturnType<typeof pageAnchor> | undefined;
+
+function pageAnchor(root: HTMLElement, item: HTMLElement) {
+  return {
+    item,
+    top: item.offsetTop,
+    height: item.offsetHeight,
+    scrollTop: root.scrollTop,
+    width: root.clientWidth,
+  };
+}
+
+function restoreAnchor() {
+  const root = containerEl.value;
+  if (!root || !anchor) return;
+  // A resize can precede the last scroll event, or clamp scrollTop at the new end.
+  const clamped = root.scrollTop + root.clientHeight >= root.scrollHeight - 1;
+  const offset = ((clamped ? anchor.scrollTop : root.scrollTop) - anchor.top) / anchor.height;
+  const { item } = anchor;
+  const top = item.offsetTop + offset * item.offsetHeight;
+  if (Math.abs(root.scrollTop - top) > 0.5) {
+    root.scrollTop = top;
+    jumpTop = root.scrollTop;
+  }
+  updateWindow();
+}
+
 watch(
-  () => [props.cropMargins, props.webtoonMode],
-  () => scrollToPage(props.currentPageIndex),
-  { flush: "post" },
+  () =>
+    props.pages
+      .slice(first.value, last.value + 1)
+      .map((page) => pageCrop(page, effectiveCrop.value)),
+  async (regions, previous) => {
+    if (regions.length !== previous.length || anchor?.width !== containerEl.value?.clientWidth)
+      return;
+    await nextTick();
+    restoreAnchor();
+  },
 );
 
 // The parent keys this component by unit; page elements stay stable as URLs arrive.
 onMounted(() => {
   const root = containerEl.value!;
   items = Array.from(root.querySelectorAll<HTMLElement>(".vertical-page-item"));
-  observer = new ResizeObserver(updateWindow);
+  observer = new ResizeObserver(restoreAnchor);
   observer.observe(root);
   scrollToPage(props.currentPageIndex);
 });
@@ -201,20 +216,24 @@ onUnmounted(() => {
           inWindow(localIdx),
           pageUrls[page.index],
           pageErrors[page.index],
-          cropMargins,
+          effectiveCrop.cropMode,
+          effectiveCrop.cropMode === 'manual'
+            ? effectiveCrop.manualInsets
+            : pageCrop(page, effectiveCrop),
         ]"
         class="vertical-page-item"
         :style="pageBoxStyle(page)"
         :data-page-index="localIdx"
       >
-        <img
+        <PageImage
           v-if="inWindow(localIdx) && pageUrls[page.index]"
+          :page="page"
+          :cover="localIdx === 0"
+          :mode="effectiveCrop.cropMode"
+          :region="pageCrop(page, effectiveCrop)"
           :src="pageUrls[page.index]"
           :alt="t('page', { page: localIdx + 1 })"
           class="vertical-page-img"
-          :style="pageImgStyle(page)"
-          draggable="false"
-          decoding="async"
         />
         <div v-else-if="pageErrors[page.index]" class="vertical-placeholder is-error" role="alert">
           {{ t("pageError", { page: localIdx + 1 }) }}
@@ -254,6 +273,7 @@ onUnmounted(() => {
   flex: 1;
   inline-size: 100%;
   block-size: 100%;
+  overflow-anchor: none;
   overflow-y: auto;
   overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
@@ -281,16 +301,6 @@ onUnmounted(() => {
   background: var(--reader-surface);
   user-select: none;
   -webkit-user-select: none;
-}
-
-.vertical-page-img {
-  position: absolute;
-  max-inline-size: none;
-  max-block-size: none;
-  object-fit: fill;
-  pointer-events: none;
-  user-select: none;
-  -webkit-user-drag: none;
 }
 
 .vertical-placeholder {

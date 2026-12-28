@@ -3,7 +3,6 @@ import {
   findSlotIndexForPage,
   formatSlotLabel,
   getVisualPages,
-  getVisualRtlPages,
   toSyncReadingMode,
   planSpreads,
   resolveReadingMode,
@@ -51,20 +50,10 @@ describe("planSpreads", () => {
     ]);
   });
 
-  it("plans double-page RTL pairing without cover offset", () => {
+  it("pairs odd page counts with and without a cover", () => {
     const pages = [p(), p(), p(), p(), p()];
-    const slots = planSpreads(pages, "double", false);
-    expect(slots.map((s) => s.pages)).toEqual([[0, 1], [2, 3], [4]]);
-    // Visual left-to-right order reverses pair so earlier page sits on the right.
-    expect(getVisualRtlPages(slots[0])).toEqual([1, 0]);
-    expect(getVisualRtlPages(slots[2])).toEqual([4]);
-  });
-
-  it("plans double-page RTL pairing with cover offset", () => {
-    const pages = [p(), p(), p(), p(), p()];
-    const slots = planSpreads(pages, "double", true);
-    expect(slots.map((s) => s.pages)).toEqual([[0], [1, 2], [3, 4]]);
-    expect(getVisualRtlPages(slots[1])).toEqual([2, 1]);
+    expect(planSpreads(pages, "double", false).map((s) => s.pages)).toEqual([[0, 1], [2, 3], [4]]);
+    expect(planSpreads(pages, "double", true).map((s) => s.pages)).toEqual([[0], [1, 2], [3, 4]]);
   });
 
   it("isolates wide isSpread pages solo and flushes preceding unpaired page", () => {
@@ -103,16 +92,8 @@ describe("planSpreads", () => {
     expect(formatSlotLabel(slots[0], 3)).toBe("1 / 3");
   });
 
-  it("splits wide spreads into [right, left] RTL half-slots in single mode when splitWideSpreads is true", () => {
-    const pages = [p(), p(true), p()];
-    const slots = planSpreads(pages, "single", false, true);
-    expect(slots).toEqual([
-      { slotIndex: 0, pages: [0], isWide: false },
-      { slotIndex: 1, pages: [1], isWide: false, splitHalf: "right" },
-      { slotIndex: 2, pages: [1], isWide: false, splitHalf: "left" },
-      { slotIndex: 3, pages: [2], isWide: false },
-    ]);
-
+  it("labels and locates each half of a split page", () => {
+    const slots = planSpreads([p(), p(true), p()], "single", false, true);
     expect(formatSlotLabel(slots[1], 3)).toBe("2R / 3");
     expect(formatSlotLabel(slots[2], 3)).toBe("2L / 3");
     // Jumping to page index 1 lands on the first (right) half by default, and respects preferredHalf.

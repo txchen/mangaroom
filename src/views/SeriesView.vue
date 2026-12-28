@@ -1,22 +1,16 @@
 <script setup lang="ts">
+import { activeDownload, downloadOffline } from "../lib/offline-download.ts";
 import { useI18n } from "../lib/i18n.ts";
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, onUnmounted, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
-import type { ReadingProgress, SeriesSummary, UnitSummary } from "../../shared/types.ts";
-import { isCompleted, progressPercent } from "../lib/unit-progress.ts";
-import { fetchSeriesDetail, formatBytes } from "../lib/api.ts";
-import {
-  downloadSeriesOffline,
-  downloadUnitOffline,
-  getCachedSeries,
-  saveCachedSeries,
-  listLocalProgress,
-  listOfflineUnits,
-  readOfflineCovers,
-  removeSeriesOffline,
-  removeUnitOffline,
-  type OfflineUnitRecord,
-} from "../lib/storage.ts";
+import type { SeriesSummary, UnitSummary } from "../../shared/types.ts";
+import { isCompleted, latestUnfinished, progressPercent } from "../../shared/unit-progress.ts";
+import ProgressMenu from "../components/ProgressMenu.vue";
+import UnitActions from "../components/UnitActions.vue";
+import { formatBytes, setFavorite } from "../lib/api.ts";
+import { editProgress, loadSeries } from "../lib/progress-sync.ts";
+import { useOfflineCovers } from "../lib/offline-covers.ts";
+import { saveCachedFavorite, removeSeriesOffline, removeUnitOffline } from "../lib/storage.ts";
 
 const { t, formatSeriesCount, formatPageProgress, formatPages } = useI18n();
 
@@ -26,7 +20,10 @@ const props = defineProps<{
 
 const seriesData = ref<SeriesSummary | null>(null);
 const loading = ref(true);
-const error = ref<"seriesError" | "downloadError" | null>(null);
+const error = ref<"seriesError" | "incompatibleDownload" | "downloadError" | "updateError" | null>(
+  null,
+);
+const saving = ref(false);
 const compact = matchMedia("(max-width: 720px)");
 const mobile = ref(compact.matches);
 const updateLayout = () => {
@@ -34,11 +31,9 @@ const updateLayout = () => {
 };
 compact.addEventListener("change", updateLayout);
 onUnmounted(() => compact.removeEventListener("change", updateLayout));
-const offlineUnits = ref<OfflineUnitRecord[]>([]);
-const offlineCoverUrls = ref<Record<string, string>>({});
-const activeDownloadKey = ref<string | null>(null);
-const downloadFraction = ref<Record<string, number>>({});
-
+const { offlineUnits, offlineCoverUrls, refreshOfflineState } = useOfflineCovers(
+  () => props.series,
+);
 const offlineIds = computed(() => new Set(offlineUnits.value.map((u) => u.unitId)));
 
 const filters = ["all", "unread", "savedFilter"] as const;
@@ -69,109 +64,52 @@ const seriesOfflineCount = computed(() => {
 
 const resumeTarget = computed<{ unit: UnitSummary; isResume: boolean } | null>(() => {
   if (!seriesData.value || seriesData.value.units.length === 0) return null;
-  const withProgress = seriesData.value.units
-    .filter((u) => u.progress !== null)
-    .sort((a, b) => (b.progress?.updatedAt ?? "").localeCompare(a.progress?.updatedAt ?? ""));
-  if (withProgress.length > 0) {
-    return { unit: withProgress[0], isResume: true };
-  }
-  return { unit: seriesData.value.units[0], isResume: false };
+  const units = seriesData.value.units;
+  const latest = latestUnfinished(units);
+  return { unit: latest ?? units.find((u) => !isCompleted(u)) ?? units[0], isResume: !!latest };
 });
 
-function mergeLocalProgress(data: SeriesSummary, locals: ReadingProgress[]): SeriesSummary {
-  const byUnit = new Map(locals.map((p) => [p.volumeId, p]));
-  return {
-    ...data,
-    units: data.units.map((u) => {
-      const local = byUnit.get(u.id);
-      const best =
-        local && (!u.progress || local.version > u.progress.version) ? local : u.progress;
-      return { ...u, progress: best };
-    }),
-  };
-}
-
-async function refreshOfflineState() {
-  const all = await listOfflineUnits();
-  offlineUnits.value = all.filter((u) => u.seriesSlug === props.series);
-
-  for (const url of Object.values(offlineCoverUrls.value)) {
-    URL.revokeObjectURL(url);
-  }
-  offlineCoverUrls.value = await readOfflineCovers(offlineUnits.value);
-}
-
-async function loadSeries() {
-  loading.value = true;
+async function saveChange(change: () => Promise<void>) {
+  if (saving.value) return;
+  saving.value = true;
   error.value = null;
   try {
-    const [locals] = await Promise.all([listLocalProgress(), refreshOfflineState()]);
-    try {
-      const res = await fetchSeriesDetail(props.series);
-      seriesData.value = mergeLocalProgress(res.series, locals);
-      void saveCachedSeries(res.series).catch(() => {});
-    } catch (err) {
-      const found = await getCachedSeries(props.series);
-      if (found) {
-        seriesData.value = mergeLocalProgress(found, locals);
-      } else {
-        throw err;
-      }
-    }
+    await change();
   } catch {
-    error.value = "seriesError";
+    error.value = "updateError";
   } finally {
-    loading.value = false;
+    saving.value = false;
   }
 }
 
-async function handleDownloadUnit(unit: UnitSummary) {
-  if (activeDownloadKey.value) return;
-  activeDownloadKey.value = unit.id;
+function toggleFavorite() {
+  const series = seriesData.value!;
+  return saveChange(async () => {
+    const { favorite } = await setFavorite(series.slug, !series.isFavorite);
+    series.isFavorite = favorite;
+    void saveCachedFavorite(series.slug, favorite).catch(() => {});
+  });
+}
+
+function changeProgress(action: "mark-read" | "clear", unit?: UnitSummary) {
+  const series = seriesData.value!;
+  if (!unit && action === "clear" && !window.confirm(t("confirmClear", { title: series.title })))
+    return;
+  return saveChange(() => editProgress(series, action, unit));
+}
+
+async function download(unit?: UnitSummary) {
+  const slug = props.series;
   error.value = null;
-  downloadFraction.value = { ...downloadFraction.value, [unit.id]: 0.05 };
-  try {
-    await downloadUnitOffline(props.series, unit.slug, (f) => {
-      downloadFraction.value = { ...downloadFraction.value, [unit.id]: f };
-    });
-    await refreshOfflineState();
-  } catch {
-    error.value = "downloadError";
-  } finally {
-    const next = { ...downloadFraction.value };
-    delete next[unit.id];
-    downloadFraction.value = next;
-    activeDownloadKey.value = null;
-  }
-}
-
-async function handleRemoveUnit(unitId: string) {
-  await removeUnitOffline(unitId);
+  const failure = await downloadOffline(slug, unit);
+  if (failure && props.series === slug) error.value = failure;
   await refreshOfflineState();
 }
 
-async function handleDownloadSeries() {
-  if (activeDownloadKey.value) return;
-  activeDownloadKey.value = "series";
-  error.value = null;
-  downloadFraction.value = { ...downloadFraction.value, series: 0.05 };
-  try {
-    await downloadSeriesOffline(props.series, (f) => {
-      downloadFraction.value = { ...downloadFraction.value, series: f };
-    });
-  } catch {
-    error.value = "downloadError";
-  } finally {
-    await refreshOfflineState();
-    const next = { ...downloadFraction.value };
-    delete next.series;
-    downloadFraction.value = next;
-    activeDownloadKey.value = null;
-  }
-}
-
-async function handleRemoveSeries() {
-  await removeSeriesOffline(props.series);
+async function remove(unitId?: string) {
+  if (activeDownload.value) return;
+  if (unitId) await removeUnitOffline(unitId);
+  else await removeSeriesOffline(props.series);
   await refreshOfflineState();
 }
 
@@ -185,20 +123,26 @@ function unitCoverSrc(unit: UnitSummary): string {
 
 watch(
   () => props.series,
-  () => {
-    void loadSeries();
+  async (slug, _, cleanup) => {
+    let active = true;
+    cleanup(() => {
+      active = false;
+    });
+    seriesData.value = null;
+    loading.value = true;
+    error.value = null;
+    void refreshOfflineState().catch(() => {});
+    try {
+      const data = await loadSeries(slug);
+      if (active) seriesData.value = data;
+    } catch {
+      if (active) error.value = "seriesError";
+    } finally {
+      if (active) loading.value = false;
+    }
   },
+  { immediate: true },
 );
-
-onMounted(() => {
-  void loadSeries();
-});
-
-onUnmounted(() => {
-  for (const url of Object.values(offlineCoverUrls.value)) {
-    URL.revokeObjectURL(url);
-  }
-});
 </script>
 
 <template>
@@ -267,7 +211,7 @@ onUnmounted(() => {
           <div class="hero-actions">
             <RouterLink
               v-if="resumeTarget"
-              :to="`/read/${seriesData.slug}/${resumeTarget.unit.slug}`"
+              :to="`/read/${seriesData.slug}/${resumeTarget.unit.slug}${isCompleted(resumeTarget.unit) ? '?start=1' : ''}`"
               class="btn-primary cta-link"
               data-testid="series-primary-cta"
             >
@@ -287,16 +231,47 @@ onUnmounted(() => {
               }}
             </RouterLink>
 
+            <div class="series-controls">
+              <button
+                type="button"
+                class="favorite-btn"
+                :disabled="saving"
+                :aria-pressed="!!seriesData.isFavorite"
+                @click="toggleFavorite"
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  width="18"
+                  height="18"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linejoin="round"
+                  :fill="seriesData.isFavorite ? 'currentColor' : 'none'"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="m12 2.7 2.9 6 6.6.9-4.8 4.7 1.2 6.6-5.9-3.1-5.9 3.1 1.2-6.6-4.8-4.7 6.6-.9Z"
+                  />
+                </svg>
+                {{ t("favorite") }}
+              </button>
+              <ProgressMenu
+                v-if="seriesData.units.length"
+                :units="seriesData.units"
+                :disabled="saving"
+                @select="changeProgress"
+              />
+            </div>
             <button
               v-if="!allUnitsOffline"
               type="button"
               class="offline-series-btn"
-              :disabled="activeDownloadKey !== null"
+              :disabled="activeDownload !== null"
               data-testid="download-series-btn"
-              @click="handleDownloadSeries"
+              @click="download()"
             >
-              <template v-if="downloadFraction.series !== undefined">
-                {{ t("downloading", { percent: Math.round(downloadFraction.series * 100) }) }}
+              <template v-if="activeDownload?.key === `series:${seriesData.slug}`">
+                {{ t("downloading", { percent: Math.round(activeDownload.fraction * 100) }) }}
               </template>
               <template v-else>
                 {{
@@ -314,7 +289,8 @@ onUnmounted(() => {
               type="button"
               class="btn-danger offline-series-btn"
               data-testid="remove-series-offline-btn"
-              @click="handleRemoveSeries"
+              :disabled="activeDownload !== null"
+              @click="remove()"
             >
               {{ t("removeSaved") }}
             </button>
@@ -412,11 +388,11 @@ onUnmounted(() => {
                   ></progress>
                 </div>
               </div>
+              <div class="volume-title">{{ unit.title }}</div>
             </RouterLink>
 
             <div class="volume-footer">
               <RouterLink :to="`/read/${unit.seriesSlug}/${unit.slug}`" class="volume-meta-link">
-                <div class="volume-title">{{ unit.title }}</div>
                 <div class="volume-sub tabular">
                   <span v-if="isCompleted(unit)" class="status-read">{{
                     t("finishedReading")
@@ -430,51 +406,16 @@ onUnmounted(() => {
                 </div>
               </RouterLink>
 
-              <button
-                v-if="!offlineIds.has(unit.id)"
-                type="button"
-                class="unit-icon-btn"
-                :disabled="activeDownloadKey !== null"
-                :data-download-unit="unit.id"
-                :aria-label="t('downloadUnit', { title: unit.title })"
-                :title="t('downloadOffline')"
-                @click="handleDownloadUnit(unit)"
-              >
-                <span v-if="downloadFraction[unit.id] !== undefined" class="pct tabular">
-                  {{ Math.round(downloadFraction[unit.id] * 100) }}%
-                </span>
-                <svg v-else viewBox="0 0 20 20" width="17" height="17" aria-hidden="true">
-                  <path
-                    d="M10 3v9m0 0-3.5-3.5M10 12l3.5-3.5M4 15.5h12"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.8"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  />
-                </svg>
-              </button>
-
-              <button
-                v-else
-                type="button"
-                class="unit-icon-btn is-saved"
-                :data-remove-unit="unit.id"
-                :aria-label="t('removeUnit', { title: unit.title })"
-                :title="t('removeCopy')"
-                @click="handleRemoveUnit(unit.id)"
-              >
-                <svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true">
-                  <path
-                    d="M5 10.5 8.5 14 15.5 6.5"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  />
-                </svg>
-              </button>
+              <UnitActions
+                :unit="unit"
+                :saved="offlineIds.has(unit.id)"
+                :busy="activeDownload !== null"
+                :fraction="activeDownload?.key === unit.id ? activeDownload.fraction : undefined"
+                :saving="saving"
+                @download="download"
+                @remove="remove"
+                @select="changeProgress"
+              />
             </div>
           </article>
         </div>
@@ -516,52 +457,16 @@ onUnmounted(() => {
             </RouterLink>
 
             <div class="chapter-actions">
-              <button
-                v-if="!offlineIds.has(unit.id)"
-                type="button"
-                class="unit-icon-btn"
-                :disabled="activeDownloadKey !== null"
-                :data-download-unit="unit.id"
-                :aria-label="t('downloadUnit', { title: unit.title })"
-                :title="t('downloadOffline')"
-                @click="handleDownloadUnit(unit)"
-              >
-                <span v-if="downloadFraction[unit.id] !== undefined" class="pct tabular">
-                  {{ Math.round(downloadFraction[unit.id] * 100) }}%
-                </span>
-                <svg v-else viewBox="0 0 20 20" width="17" height="17" aria-hidden="true">
-                  <path
-                    d="M10 3v9m0 0-3.5-3.5M10 12l3.5-3.5M4 15.5h12"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.8"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  />
-                </svg>
-              </button>
-
-              <button
-                v-else
-                type="button"
-                class="unit-icon-btn is-saved"
-                data-testid="offline-badge"
-                :data-remove-unit="unit.id"
-                :aria-label="t('removeUnit', { title: unit.title })"
-                :title="t('removeCopy')"
-                @click="handleRemoveUnit(unit.id)"
-              >
-                <svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true">
-                  <path
-                    d="M5 10.5 8.5 14 15.5 6.5"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  />
-                </svg>
-              </button>
+              <UnitActions
+                :unit="unit"
+                :saved="offlineIds.has(unit.id)"
+                :busy="activeDownload !== null"
+                :fraction="activeDownload?.key === unit.id ? activeDownload.fraction : undefined"
+                :saving="saving"
+                @download="download"
+                @remove="remove"
+                @select="changeProgress"
+              />
             </div>
           </li>
         </ul>
@@ -714,6 +619,23 @@ onUnmounted(() => {
   font-size: 0.9rem;
 }
 
+.series-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.favorite-btn {
+  min-block-size: max(2.4rem, var(--target-size));
+  background: var(--bg-glass);
+}
+
+.favorite-btn[aria-pressed="true"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: transparent;
+}
+
 .offline-series-btn:hover:not(:disabled) {
   background: var(--bg-hover);
 }
@@ -752,34 +674,16 @@ onUnmounted(() => {
   }
 }
 
-.library-toolbar,
-.filters {
+.library-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
 }
-.filters {
-  background: var(--bg-subtle);
-  padding: 3px;
-  border-radius: 999px;
-}
-.library-toolbar button {
+.sort-toggle {
   border: 0;
   background: transparent;
   color: var(--text-muted);
   font-size: 0.85rem;
-  padding: 0.45rem clamp(0.65rem, 2vw, 1.25rem);
-}
-.library-toolbar button:hover {
-  color: var(--text);
-}
-.filters [aria-pressed="true"] {
-  background: var(--bg-selected);
-  color: var(--text);
-  font-weight: 600;
-  box-shadow: var(--switch-shadow);
-}
-.library-toolbar .sort-toggle {
   padding-inline-end: 0.25rem;
 }
 @media (max-width: 375px) {
@@ -820,7 +724,7 @@ onUnmounted(() => {
 .volume-card {
   display: flex;
   flex-direction: column;
-  gap: 0.7rem;
+  gap: 0.15rem;
   min-inline-size: 0;
 }
 
@@ -828,7 +732,7 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.4rem;
+  gap: 0;
 }
 
 .volume-meta-link {
@@ -837,6 +741,7 @@ onUnmounted(() => {
 }
 
 .volume-title {
+  margin-top: 0.65rem;
   font-size: 0.93rem;
   font-weight: 600;
   display: -webkit-box;
@@ -938,31 +843,5 @@ onUnmounted(() => {
   flex-shrink: 0;
   display: flex;
   align-items: center;
-}
-
-.unit-icon-btn {
-  inline-size: max(2.2rem, var(--target-size));
-  block-size: max(2.2rem, var(--target-size));
-  padding: 0;
-  border-radius: 999px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-muted);
-  flex-shrink: 0;
-}
-
-.unit-icon-btn:hover:not(:disabled) {
-  color: var(--text);
-  background: var(--bg-hover);
-  border-color: transparent;
-}
-
-.unit-icon-btn.is-saved {
-  color: var(--text);
-}
-
-.pct {
-  font-size: 0.72rem;
-  font-weight: 600;
 }
 </style>

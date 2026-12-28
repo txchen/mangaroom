@@ -1,34 +1,27 @@
 <script setup lang="ts">
 import { useI18n } from "../lib/i18n.ts";
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { RouterLink } from "vue-router";
 import type {
   ContinueReadingItem,
   LibraryResponse,
-  ReadingProgress,
   SeriesSummary,
   UnitSummary,
 } from "../../shared/types.ts";
-import { isCompleted, progressPercent } from "../lib/unit-progress.ts";
-import { fetchLibrary } from "../lib/api.ts";
-import {
-  getCachedLibrary,
-  listLocalProgress,
-  listOfflineUnits,
-  readOfflineCovers,
-  saveCachedLibrary,
-  type OfflineUnitRecord,
-} from "../lib/storage.ts";
+import { isCompleted, progressPercent } from "../../shared/unit-progress.ts";
+import { loadLibrary } from "../lib/progress-sync.ts";
+import { useOfflineCovers } from "../lib/offline-covers.ts";
 
 const { t, formatSeriesCount, formatPageProgress } = useI18n();
 
 const library = ref<LibraryResponse | null>(null);
 const loading = ref(true);
 const failed = ref(false);
-const offlineUnits = ref<OfflineUnitRecord[]>([]);
-const offlineCoverUrls = ref<Record<string, string>>({});
+const { offlineUnits, offlineCoverUrls, refreshOfflineState } = useOfflineCovers();
 
 const query = ref("");
+const filters = ["all", "favorites", "unread"] as const;
+const filter = ref<(typeof filters)[number]>("all");
 const sort = ref<"title" | "recent" | "unread">("title");
 const shelf = computed(() => {
   const needle = query.value.trim().toLocaleLowerCase();
@@ -46,6 +39,11 @@ const shelf = computed(() => {
       }
       return { series, unread, recent };
     })
+    .filter(({ series, unread }) => {
+      if (filter.value === "favorites") return series.isFavorite;
+      if (filter.value === "unread") return unread > 0;
+      return true;
+    })
     .sort((a, b) => {
       const byTitle = a.series.title.localeCompare(b.series.title);
       if (sort.value === "unread") return b.unread - a.unread || byTitle;
@@ -59,40 +57,6 @@ const shelf = computed(() => {
     });
 });
 
-function mergeLocalProgress(data: LibraryResponse, locals: ReadingProgress[]): LibraryResponse {
-  const byUnit = new Map(locals.map((p) => [p.volumeId, p]));
-
-  const series = data.series.map((s) => ({
-    ...s,
-    units: s.units.map((u) => {
-      const local = byUnit.get(u.id);
-      const best =
-        local && (!u.progress || local.version > u.progress.version) ? local : u.progress;
-      return { ...u, progress: best };
-    }),
-  }));
-
-  const continueItems: ContinueReadingItem[] = [];
-  for (const s of series) {
-    for (const u of s.units) {
-      if (u.progress && !isCompleted(u)) {
-        continueItems.push({
-          seriesSlug: s.slug,
-          seriesTitle: s.title,
-          seriesCoverPath: s.coverPath,
-          unitKind: u.unitKind,
-          unit: u,
-        });
-      }
-    }
-  }
-  continueItems.sort((a, b) =>
-    (b.unit.progress?.updatedAt ?? "").localeCompare(a.unit.progress?.updatedAt ?? ""),
-  );
-
-  return { ...data, series, continueReading: continueItems };
-}
-
 const offlineCountBySeries = computed(() => {
   const map = new Map<string, number>();
   for (const u of offlineUnits.value) {
@@ -100,41 +64,6 @@ const offlineCountBySeries = computed(() => {
   }
   return map;
 });
-
-async function refreshOfflineState() {
-  const records = await listOfflineUnits();
-  offlineUnits.value = records;
-
-  for (const url of Object.values(offlineCoverUrls.value)) {
-    URL.revokeObjectURL(url);
-  }
-
-  offlineCoverUrls.value = await readOfflineCovers(records);
-}
-
-async function loadLibrary() {
-  loading.value = true;
-  failed.value = false;
-  try {
-    const [locals] = await Promise.all([listLocalProgress(), refreshOfflineState()]);
-    try {
-      const remote = await fetchLibrary();
-      await saveCachedLibrary(remote);
-      library.value = mergeLocalProgress(remote, locals);
-    } catch (err) {
-      const cached = await getCachedLibrary();
-      if (cached) {
-        library.value = mergeLocalProgress(cached, locals);
-      } else {
-        throw err;
-      }
-    }
-  } catch {
-    failed.value = true;
-  } finally {
-    loading.value = false;
-  }
-}
 
 function seriesCoverSrc(series: SeriesSummary): string {
   return offlineCoverUrls.value[series.slug] ?? series.coverPath;
@@ -167,13 +96,14 @@ function compactUnitLabel(unit: UnitSummary): string {
   });
 }
 
-onMounted(() => {
-  void loadLibrary();
-});
-
-onUnmounted(() => {
-  for (const url of Object.values(offlineCoverUrls.value)) {
-    URL.revokeObjectURL(url);
+onMounted(async () => {
+  void refreshOfflineState().catch(() => {});
+  try {
+    library.value = await loadLibrary();
+  } catch {
+    failed.value = true;
+  } finally {
+    loading.value = false;
   }
 });
 </script>
@@ -267,11 +197,33 @@ onUnmounted(() => {
           </search>
         </div>
 
+        <div v-if="library.series.length" class="filters" role="group" :aria-label="t('filters')">
+          <button
+            v-for="option in filters"
+            :key="option"
+            type="button"
+            :aria-pressed="filter === option"
+            @click="filter = option"
+          >
+            {{ t(option) }}
+          </button>
+        </div>
+
         <div v-if="library.series.length === 0" class="empty-state">
           {{ t("emptyLibrary") }}
         </div>
 
-        <p v-else-if="!shelf.length" role="status" class="empty-state">{{ t("noMatch") }}</p>
+        <p v-else-if="!shelf.length" role="status" class="empty-state">
+          {{
+            t(
+              query.trim() || filter === "all"
+                ? "noMatch"
+                : filter === "favorites"
+                  ? "noFavorites"
+                  : "caughtUp",
+            )
+          }}
+        </p>
         <div v-else class="series-grid">
           <article
             v-for="({ series, unread }, i) in shelf"

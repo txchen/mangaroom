@@ -51,6 +51,8 @@ npx mangaroom publish ./books/harbor --slug harbor --remote
 
 Open the configured hostname and sign in. Back up the private instance, original books and D1. The ledger describes every deployed prefix; it does not contain the books. Serialize content changes so two publishers cannot overwrite each other's ledger.
 
+**Upgrading from 0.1.x:** After updating the package in your private instance, run `npx mangaroom deploy --migrate`. This applies `0003_favorites.sql` and `0004_progress_resets.sql` before deploying the app. No book rebuild is needed.
+
 ## Commands
 
 Run `npx mangaroom` followed by one of these commands in the instance. Content changes stay local unless you pass `--remote`. `deploy` is remote by default.
@@ -65,7 +67,7 @@ Run `npx mangaroom` followed by one of these commands in the instance. Content c
 | `meta fetch harbor` | Fill missing metadata from Bangumi. |
 | `sync-meta harbor` | Apply metadata and reading-order edits without repacking. |
 | `export harbor --out ./exports` | Write one CBZ with `ComicInfo.xml` per unit. |
-| `remove harbor` | Remove a whole series. Remote removal also deletes its progress. |
+| `remove harbor` | Remove a whole series. Remote removal also deletes progress, reset revisions and favorites. |
 
 Read the [CLI reference](docs/cli.md) for all options, mixed-series updates and backups. The [v1 data format](docs/data-format.md) specifies the manifest, byte layout, loading protocol, D1 schema and device state.
 
@@ -92,4 +94,4 @@ npm pack --dry-run            # rebuild and inspect the package file list
 
 ## License
 
-[MITNC-1.0](LICENSE) (`LicenseRef-MITNC-1.0`) includes exclusions. It is not the standard MIT license.
+MangaRoom uses the [MIT + NO CLAUDE License](LICENSE) (`LicenseRef-MITNC-1.0`), not the standard MIT license. See [third-party notices](THIRD-PARTY-NOTICES.txt) for bundled dependencies.

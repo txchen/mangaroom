@@ -1,4 +1,5 @@
 import type { ReadingDirection, TapZonePreset } from "../../shared/types.ts";
+import { swipeOffset, type Turn } from "./pager.ts";
 import { resolveTapZone } from "./tap-zones.ts";
 
 export { resolveTapZone, type TapZoneAction } from "./tap-zones.ts";
@@ -11,14 +12,15 @@ export interface TransformState {
 }
 
 export interface GestureCallbacks {
-  onNext: () => void;
-  onPrev: () => void;
+  onTurn: (direction: Turn) => void;
+  onRelease: (direction: Turn | null, offset: number) => void;
   onToggleHud: () => void;
   onTransformChange: (state: TransformState) => void;
   canNext?: () => boolean;
   canPrev?: () => boolean;
   getTapZonePreset?: () => TapZonePreset;
   getReadingDirection?: () => ReadingDirection;
+  canWheelPage?: () => boolean;
   isEnabled?: () => boolean;
 }
 
@@ -26,9 +28,8 @@ const EDGE_DEAD_ZONE_PX = 24;
 const SWIPE_THRESHOLD_PX = 48;
 const SWIPE_FLICK_MIN_PX = 24;
 const SWIPE_FLICK_VELOCITY = 0.42; // px per ms
-const DOUBLE_TAP_WINDOW_MS = 200;
+const DOUBLE_TAP_WINDOW_MS = 160;
 const DOUBLE_TAP_DISTANCE_PX = 34;
-const MAX_BOUNDARY_DRAG_PX = 56;
 const MIN_SCALE = 1;
 const MAX_SCALE = 4;
 
@@ -62,6 +63,10 @@ export function attachStageGestures(
 
   let downPoint: Point | null = null;
   let downTime = 0;
+  let peakDx = 0;
+  let recentDx = 0;
+  let recentTime = 0;
+  let reversedAt = -Infinity;
   let downPointerType = "mouse";
   let downNearEdge = false;
   let moved = false;
@@ -83,12 +88,14 @@ export function attachStageGestures(
   let lastTapPoint: Point | null = null;
   let singleTapTimer: number | null = null;
 
+  const activeCanvas = () => element.querySelector(".pager-slot:not([inert]) .spread-canvas");
+
   const clampPan = (nextScale: number, nextTx: number, nextTy: number) => {
     if (nextScale <= 1.01) {
       return { tx: 0, ty: 0 };
     }
     const rect = element.getBoundingClientRect();
-    const canvas = element.firstElementChild;
+    const canvas = activeCanvas();
     const maxTx = ((nextScale - 1) * Math.max(rect.width, canvas?.clientWidth ?? 0)) / 2;
     const maxTy = ((nextScale - 1) * Math.max(rect.height, canvas?.clientHeight ?? 0)) / 2;
     return {
@@ -141,6 +148,8 @@ export function attachStageGestures(
   };
 
   const dispatchTapZone = (pt: Point) => {
+    if (callbacks.isEnabled?.() === false) return;
+    if (scale > 1.02) return callbacks.onToggleHud();
     const rect = element.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
     const normX = (pt.x - rect.left) / rect.width;
@@ -148,13 +157,8 @@ export function attachStageGestures(
     const preset = callbacks.getTapZonePreset ? callbacks.getTapZonePreset() : "right-left";
     const direction = callbacks.getReadingDirection ? callbacks.getReadingDirection() : "rtl";
     const action = resolveTapZone(normX, normY, preset, direction);
-    if (action === "next") {
-      callbacks.onNext();
-    } else if (action === "prev") {
-      callbacks.onPrev();
-    } else {
-      callbacks.onToggleHud();
-    }
+    if (action === "menu") callbacks.onToggleHud();
+    else callbacks.onTurn(action);
   };
 
   const onPointerDown = (e: PointerEvent) => {
@@ -171,7 +175,9 @@ export function attachStageGestures(
     if (pointers.size === 1) {
       const rect = element.getBoundingClientRect();
       downPoint = pt;
-      downTime = performance.now();
+      downTime = recentTime = performance.now();
+      peakDx = recentDx = 0;
+      reversedAt = -Infinity;
       downPointerType = e.pointerType;
       downNearEdge = pt.x - rect.left < EDGE_DEAD_ZONE_PX || rect.right - pt.x < EDGE_DEAD_ZONE_PX;
       moved = false;
@@ -187,6 +193,7 @@ export function attachStageGestures(
       if (singleTapTimer !== null) {
         window.clearTimeout(singleTapTimer);
         singleTapTimer = null;
+        lastTapPoint = null;
       }
       if (swipeAxis === "horizontal" && scale <= 1.02) {
         tx = 0;
@@ -201,7 +208,7 @@ export function attachStageGestures(
       pinchStartMid = midpoint(p1, p2);
       pinchOriginTx = tx;
       pinchOriginTy = ty;
-      const rect = (element.firstElementChild ?? element).getBoundingClientRect();
+      const rect = (activeCanvas() ?? element).getBoundingClientRect();
       pinchFocus = {
         x: pinchStartMid.x - rect.left - rect.width / 2,
         y: pinchStartMid.y - rect.top - rect.height / 2,
@@ -213,6 +220,16 @@ export function attachStageGestures(
     dx > 0 === ((callbacks.getReadingDirection?.() ?? "rtl") === "rtl");
   const canSwipe = (dx: number) =>
     (isForward(dx) ? callbacks.canNext : callbacks.canPrev)?.() ?? true;
+
+  function trackSwipe(dx: number) {
+    const now = performance.now();
+    if (Math.abs(dx) >= Math.abs(peakDx)) peakDx = dx;
+    if (now - recentTime <= 100 && (recentDx - dx) * Math.sign(peakDx) >= 16) reversedAt = now;
+    if (now - recentTime > 100 || Math.abs(dx) > Math.abs(recentDx)) {
+      recentTime = now;
+      recentDx = dx;
+    }
+  }
 
   const onPointerMove = (e: PointerEvent) => {
     if (!pointers.has(e.pointerId)) return;
@@ -266,11 +283,14 @@ export function attachStageGestures(
           swipeAxis = Math.abs(dx) >= Math.abs(dy) * 1.15 ? "horizontal" : "vertical";
         }
         if (swipeAxis === "horizontal") {
-          const isBlocked = !canSwipe(dx);
-          const visualDx = isBlocked
-            ? Math.max(-MAX_BOUNDARY_DRAG_PX, Math.min(MAX_BOUNDARY_DRAG_PX, dx * 0.22))
-            : dx * 0.85;
-          tx = visualDx;
+          if (singleTapTimer !== null && lastTapPoint) {
+            window.clearTimeout(singleTapTimer);
+            singleTapTimer = null;
+            dispatchTapZone(lastTapPoint);
+            lastTapPoint = null;
+          }
+          trackSwipe(dx);
+          tx = swipeOffset(dx, !canSwipe(dx));
           ty = 0;
           isDragging = true;
           emitTransform();
@@ -284,6 +304,12 @@ export function attachStageGestures(
     const endPoint = { x: e.clientX, y: e.clientY };
     pointers.delete(e.pointerId);
 
+    if (pointers.size === 1 && scale > 1.02) {
+      const [remaining] = pointers.values();
+      downPoint = panStart = remaining;
+      panOriginTx = tx;
+      panOriginTy = ty;
+    }
     if (pointers.size > 0) return;
 
     const start = downPoint;
@@ -312,24 +338,19 @@ export function attachStageGestures(
 
     // Horizontal swipe navigation when unzoomed and started outside edge dead-zones.
     if (scale <= 1.02 && !downNearEdge && activeSwipeAxis === "horizontal") {
+      trackSwipe(dx);
+      const retreat = Math.abs(peakDx) - dx * Math.sign(peakDx);
+      const cancelled = retreat >= 32 || (retreat >= 16 && performance.now() - reversedAt <= 100);
       const meetsSwipe =
+        !cancelled &&
         (Math.abs(dx) >= SWIPE_THRESHOLD_PX ||
           (Math.abs(dx) >= SWIPE_FLICK_MIN_PX && velocity >= SWIPE_FLICK_VELOCITY)) &&
-        Math.abs(dx) > Math.abs(dy) * 1.2 &&
-        elapsed < 750;
+        Math.abs(dx) > Math.abs(dy) * 1.2;
 
-      if (meetsSwipe && canSwipe(dx)) {
-        resetZoom();
-        if (isForward(dx)) callbacks.onNext();
-        else callbacks.onPrev();
-        return;
-      }
-
-      // Snap back smoothly if swipe didn't cross threshold or hit volume boundary.
-      isDragging = false;
-      tx = 0;
-      ty = 0;
-      emitTransform();
+      const turn = meetsSwipe && canSwipe(dx) ? (isForward(dx) ? "next" : "prev") : null;
+      const offset = tx;
+      resetZoom();
+      callbacks.onRelease(turn, offset);
       return;
     }
 
@@ -341,7 +362,6 @@ export function attachStageGestures(
     if (moved) return;
 
     // Tap / double-tap detection.
-    // On touch, disambiguate double-tap zoom vs single tap zone with a snappy 200ms window.
     // On mouse, dispatch tap zones immediately so rapid clicks flip pages or toggle HUD cleanly.
     if (downPointerType === "touch") {
       const now = performance.now();
@@ -364,21 +384,18 @@ export function attachStageGestures(
         return;
       }
 
+      if (singleTapTimer !== null && lastTapPoint) {
+        window.clearTimeout(singleTapTimer);
+        dispatchTapZone(lastTapPoint);
+      }
       lastTapTime = now;
       lastTapPoint = endPoint;
       singleTapTimer = window.setTimeout(() => {
         singleTapTimer = null;
-        if (scale <= 1.02) {
-          dispatchTapZone(endPoint);
-        } else {
-          callbacks.onToggleHud();
-        }
+        lastTapPoint = null;
+        dispatchTapZone(endPoint);
       }, DOUBLE_TAP_WINDOW_MS);
-    } else if (scale <= 1.02) {
-      dispatchTapZone(endPoint);
-    } else {
-      callbacks.onToggleHud();
-    }
+    } else dispatchTapZone(endPoint);
   };
 
   const onPointerCancel = (e: PointerEvent) => {
@@ -391,12 +408,41 @@ export function attachStageGestures(
       swipeAxis = "none";
       isDragging = false;
       if (hadDrag) {
-        tx = 0;
-        ty = 0;
-        emitTransform();
-      }
+        const offset = tx;
+        resetZoom();
+        callbacks.onRelease(null, offset);
+      } else emitTransform();
     }
   };
+
+  let wheelTime = -Infinity;
+  let wheelDistance = 0;
+  let wheelLocked = false;
+  const onWheel = (e: WheelEvent) => {
+    if (
+      e.ctrlKey ||
+      scale > 1.02 ||
+      pointers.size ||
+      callbacks.isEnabled?.() === false ||
+      !callbacks.canWheelPage?.() ||
+      Math.abs(e.deltaX) <= Math.abs(e.deltaY) * 1.5
+    )
+      return;
+    e.preventDefault();
+    const now = performance.now();
+    if (now - wheelTime > 240) {
+      wheelDistance = 0;
+      wheelLocked = false;
+    }
+    wheelTime = now;
+    if (wheelLocked) return;
+    wheelDistance +=
+      e.deltaX * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? element.clientWidth : 1);
+    if (Math.abs(wheelDistance) < SWIPE_THRESHOLD_PX) return;
+    wheelLocked = true;
+    callbacks.onTurn(isForward(-wheelDistance) ? "next" : "prev");
+  };
+  element.addEventListener("wheel", onWheel, { passive: false });
 
   // Keep two-finger gestures out of the native fit-mode scroller.
   const onTouchMove = (e: TouchEvent) => {
@@ -413,6 +459,7 @@ export function attachStageGestures(
     setZoom: (s) => setZoom(s),
     destroy() {
       if (singleTapTimer !== null) window.clearTimeout(singleTapTimer);
+      element.removeEventListener("wheel", onWheel);
       element.removeEventListener("touchmove", onTouchMove);
       element.removeEventListener("pointerdown", onPointerDown);
       element.removeEventListener("pointermove", onPointerMove);

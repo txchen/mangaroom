@@ -243,13 +243,10 @@ export function parseEpubSpineImages(zipEntries) {
 
   // 3. Walk <spine> <itemref idref="..."> in exact order.
   const orderedImageKeys = [];
-  const seenImages = new Set();
 
   const pushImageKey = (imgPath) => {
     const found = getBytes(imgPath);
     if (!found || !isImageFilename(found.key)) return;
-    if (seenImages.has(found.key)) return;
-    seenImages.add(found.key);
     orderedImageKeys.push(found.key);
   };
 
@@ -320,15 +317,14 @@ export function parseUnitNumber(rawName, comicInfo = null) {
   const baseName = path.basename(String(rawName ?? "")).replace(/\.[a-z][a-z0-9]*$/i, "");
 
   if (comicInfo) {
-    if (comicInfo.number !== undefined && Number.isFinite(comicInfo.number)) {
+    if (Number.isFinite(comicInfo.number)) {
       return {
         number: comicInfo.number,
         sortOrder: comicInfo.number,
-        detectedKind:
-          comicInfo.volume !== undefined && comicInfo.number === undefined ? "volume" : "chapter",
+        detectedKind: "chapter",
       };
     }
-    if (comicInfo.volume !== undefined && Number.isFinite(comicInfo.volume)) {
+    if (Number.isFinite(comicInfo.volume)) {
       return {
         number: comicInfo.volume,
         sortOrder: comicInfo.volume,
@@ -393,13 +389,9 @@ export function formatUnitSlug(unitKind, number, fallbackName) {
   return slugify(fallbackName, unitKind === "chapter" ? "ch-01" : "vol-01");
 }
 
-function formatNumberLabel(number) {
-  return Number.isInteger(number) ? String(number) : String(number);
-}
-
 export function buildUnitTitle(unitKind, number, rawName, comicInfo = null) {
   const prefix = unitKind === "chapter" ? "Ch." : "Vol.";
-  const numStr = formatNumberLabel(number);
+  const numStr = String(number);
 
   if (comicInfo?.title) {
     const t = comicInfo.title.trim();

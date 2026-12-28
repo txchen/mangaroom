@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { RouterLink, RouterView, useRoute } from "vue-router";
 import { onAuthExpired } from "./lib/api.ts";
-import { flushPendingProgressQueue } from "./lib/progress-sync.ts";
+import { reconnect } from "./lib/progress-sync.ts";
 
 import { useTheme } from "./lib/theme.ts";
 import { useI18n } from "./lib/i18n.ts";
@@ -19,7 +19,7 @@ const authExpired = ref(false);
 
 const handleOnline = () => {
   isOnline.value = true;
-  void flushPendingProgressQueue();
+  void reconnect().catch(() => {});
 };
 const handleOffline = () => {
   isOnline.value = false;
@@ -106,7 +106,7 @@ onUnmounted(() => {
     </div>
 
     <main :class="isReaderRoute ? 'reader-main' : 'page-main'">
-      <RouterView />
+      <RouterView v-if="!authExpired" />
     </main>
   </div>
 </template>

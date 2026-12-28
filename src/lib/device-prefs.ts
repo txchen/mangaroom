@@ -1,4 +1,5 @@
 import type {
+  CropMode,
   FitMode,
   ReaderTheme,
   ReadingDirection,
@@ -7,16 +8,54 @@ import type {
   TapZonePreset,
 } from "../../shared/types.ts";
 
+import { clampInsets, type CropSettings } from "./crop.ts";
+
+const seriesCropKey = (series: string) => "mangaroom:series-crop:v1:" + series;
+
+export function loadSeriesCrop(
+  series: string,
+  fallback: DeviceReaderPrefs["cropMode"],
+): CropSettings {
+  try {
+    const raw = getStorage()?.getItem(seriesCropKey(series));
+    if (raw) {
+      const { cropMode, manualInsets, lastMode } = JSON.parse(raw) as CropSettings;
+      if (
+        cropMode === "off" ||
+        cropMode === "auto" ||
+        cropMode === "aggressive" ||
+        cropMode === "manual"
+      )
+        return {
+          cropMode,
+          manualInsets: clampInsets(manualInsets),
+          lastMode: lastMode === "manual" || lastMode === "aggressive" ? lastMode : "auto",
+        };
+    }
+  } catch {
+    // Invalid or inaccessible storage.
+  }
+  return { cropMode: fallback, manualInsets: clampInsets() };
+}
+
+export function saveSeriesCrop(series: string, crop: CropSettings) {
+  try {
+    getStorage()?.setItem(seriesCropKey(series), JSON.stringify(crop));
+  } catch {
+    // Keep session settings when storage is unavailable.
+  }
+}
+
 export interface DeviceReaderPrefs {
   // Absent overrides follow the current series, even after saving unrelated settings.
   readingMode?: ReadingMode;
   webtoonMode?: boolean;
   fitMode: FitMode;
-  cropMargins: boolean;
+  cropMode: Exclude<CropMode, "manual">;
   splitSpreads: boolean;
   showCornerPage: boolean;
   readingDirection?: ReadingDirection;
-  tapZonePreset: TapZonePreset;
+  tapZonePreset?: TapZonePreset;
   readerTheme: ReaderTheme;
   keepScreenOn: boolean;
   showTransitionCard: boolean;
@@ -24,10 +63,9 @@ export interface DeviceReaderPrefs {
 
 export const DEFAULT_DEVICE_PREFS: DeviceReaderPrefs = {
   fitMode: "contain",
-  cropMargins: true,
+  cropMode: "auto",
   splitSpreads: true,
   showCornerPage: true,
-  tapZonePreset: "right-left",
   readerTheme: "black",
   keepScreenOn: true,
   showTransitionCard: true,
@@ -49,7 +87,14 @@ function isReadingDirection(val: unknown): val is ReadingDirection {
 }
 
 function isTapZonePreset(val: unknown): val is TapZonePreset {
-  return val === "right-left" || val === "l-shape" || val === "kindle" || val === "disabled";
+  return (
+    val === "right-hand" ||
+    val === "left-hand" ||
+    val === "right-left" ||
+    val === "l-shape" ||
+    val === "kindle" ||
+    val === "disabled"
+  );
 }
 
 function isReaderTheme(val: unknown): val is ReaderTheme {
@@ -66,21 +111,33 @@ function getStorage(): StorageLike | null {
   return candidate && typeof candidate.getItem === "function" ? candidate : null;
 }
 
+export function defaultTapZonePreset(width: number): TapZonePreset {
+  return width < 1000 && globalThis.matchMedia?.("(pointer: coarse)")?.matches
+    ? "right-hand"
+    : "right-left";
+}
+
 export function loadDevicePrefs(): DeviceReaderPrefs {
   try {
     const storage = getStorage();
     if (!storage) return { ...DEFAULT_DEVICE_PREFS };
     const raw = storage.getItem(STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as Partial<Record<keyof DeviceReaderPrefs, unknown>>;
+      const parsed = JSON.parse(raw) as Partial<
+        Record<keyof DeviceReaderPrefs | "cropMargins", unknown>
+      >;
       return {
         readingMode: isReadingMode(parsed.readingMode) ? parsed.readingMode : undefined,
         webtoonMode: typeof parsed.webtoonMode === "boolean" ? parsed.webtoonMode : undefined,
         fitMode: isFitMode(parsed.fitMode) ? parsed.fitMode : DEFAULT_DEVICE_PREFS.fitMode,
-        cropMargins:
-          typeof parsed.cropMargins === "boolean"
-            ? parsed.cropMargins
-            : DEFAULT_DEVICE_PREFS.cropMargins,
+        cropMode:
+          parsed.cropMode === "auto" ||
+          parsed.cropMode === "off" ||
+          parsed.cropMode === "aggressive"
+            ? parsed.cropMode
+            : parsed.cropMargins === false
+              ? "off"
+              : "auto",
         splitSpreads:
           typeof parsed.splitSpreads === "boolean"
             ? parsed.splitSpreads
@@ -92,9 +149,7 @@ export function loadDevicePrefs(): DeviceReaderPrefs {
         readingDirection: isReadingDirection(parsed.readingDirection)
           ? parsed.readingDirection
           : undefined,
-        tapZonePreset: isTapZonePreset(parsed.tapZonePreset)
-          ? parsed.tapZonePreset
-          : DEFAULT_DEVICE_PREFS.tapZonePreset,
+        tapZonePreset: isTapZonePreset(parsed.tapZonePreset) ? parsed.tapZonePreset : undefined,
         readerTheme: isReaderTheme(parsed.readerTheme)
           ? parsed.readerTheme
           : DEFAULT_DEVICE_PREFS.readerTheme,

@@ -167,13 +167,6 @@ export function getVisualPages(slot: SpreadSlot, direction: ReadingDirection = "
   return [slot.pages[0]];
 }
 
-/**
- * Backwards-compatible alias returning RTL left-to-right visual order.
- */
-export function getVisualRtlPages(slot: SpreadSlot): number[] {
-  return getVisualPages(slot, "rtl");
-}
-
 export function findSlotIndexForPage(
   slots: ReadonlyArray<SpreadSlot>,
   pageIndex: number,

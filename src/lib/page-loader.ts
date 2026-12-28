@@ -77,10 +77,6 @@ export class SeriesPageLoader {
     }
   }
 
-  get isOfflineBacked(): boolean {
-    return this.offlineBacked;
-  }
-
   setOfflineBacked(value: boolean): void {
     this.offlineBacked = value;
   }
@@ -318,6 +314,7 @@ export class SeriesPageLoader {
     if (cacheHit) {
       blob = cached;
     } else {
+      if (navigator.onLine === false) throw new Error("Pack not available offline");
       const first = [...stream.pending].find((request) => !request.prefetch);
       if (first && first.page.offset > RANGE_THRESHOLD) this.startRange(first, stream, size);
       try {

@@ -1,4 +1,4 @@
-import { checkSlug, libraryFile, readJson, saveJson } from "./instance.mjs";
+import { checkSlug, libraryFile, readJson, saveJson, version } from "./instance.mjs";
 
 const roles = ["作者", "作画", "原作"];
 function field(box, key) {
@@ -42,7 +42,7 @@ export function parseSubject(subject, aliases = new Map()) {
 async function request(endpoint, body) {
   const response = await fetch("https://api.bgm.tv/v0/" + endpoint, {
     method: body ? "POST" : "GET",
-    headers: { "User-Agent": "mangaroom/0.1.0", "Content-Type": "application/json" },
+    headers: { "User-Agent": `mangaroom/${version}`, "Content-Type": "application/json" },
     body: JSON.stringify(body),
     redirect: "error",
     signal: AbortSignal.timeout(15000),

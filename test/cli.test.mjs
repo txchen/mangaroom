@@ -14,7 +14,7 @@ import { defineMangaRoomConfig } from "mangaroom/config";
 import { mergeMetadata, parseSubject } from "../cli/lib/bangumi.mjs";
 import { checkLivePacks } from "../cli/lib/library.mjs";
 import { migrate } from "../cli/lib/deploy.mjs";
-import { metadataSql, unitOrderSql } from "../cli/lib/ingest-lib.mjs";
+import { ingestSeries, metadataSql, unitOrderSql } from "../cli/lib/ingest-lib.mjs";
 import { parseComicInfoXml } from "../cli/lib/archive-reader.mjs";
 import { readJson, saveJson } from "../cli/lib/instance.mjs";
 
@@ -23,6 +23,118 @@ const run = (root, ...args) =>
   promisify(execFile)(process.execPath, [cli, ...args], {
     env: { ...process.env, MANGAROOM_INSTANCE_DIR: root },
   });
+
+void test("publish refuses overlapping sources before staging or contacting Cloudflare", async (t) => {
+  const root = await instance(t);
+  const input = path.join(root, "book", "source");
+  const sentinel = path.join(input, "1.png");
+  await fs.mkdir(input, { recursive: true });
+  await fs.writeFile(sentinel, "untouched");
+  await fs.symlink(input, path.join(root, "alias"), "dir");
+  for (const [out, slug, mode] of [
+    [root, "book", "--local"],
+    [path.dirname(input), "source", "--dry-run"],
+    [path.join(root, "alias", "new"), "book", "--remote"],
+  ]) {
+    await assert.rejects(
+      run(root, "publish", input, "--slug", slug, "--out", out, mode),
+      /overlap/,
+    );
+  }
+  await assert.rejects(ingestSeries({ input, seriesSlug: "book", outRoot: root }), /overlap/);
+  assert.equal(await fs.readFile(sentinel, "utf8"), "untouched");
+});
+
+async function stagedBook(t) {
+  const root = await instance(t);
+  for (const [name, background] of [
+    ["Vol. 1", "red"],
+    ["Vol. 2", "blue"],
+  ]) {
+    const dir = path.join(root, name);
+    await fs.mkdir(dir);
+    await sharp({ create: { width: 32, height: 48, channels: 3, background } })
+      .png()
+      .toFile(path.join(dir, "1.png"));
+  }
+  await run(root, "publish", "Vol. 1", "--slug", "book");
+  return root;
+}
+
+void test("dry-run applies the same selection rules as publish", async (t) => {
+  const root = await stagedBook(t);
+  for (const [args, reason] of [
+    [["Vol. 2", "--replace-unit", "vol-02"], /Unknown replacement/],
+    [["Vol. 2", "--replace-unit", "vol-01"], /not found in source/],
+    [["--remove-units", "vol-01"], /whole series/],
+    [["Vol. 1", "--append"], /No new units/],
+  ]) {
+    await assert.rejects(run(root, "publish", "--slug", "book", "--dry-run", ...args), reason);
+  }
+});
+
+void test("fresh remote publish rejects omitted ledger and manifest units before remote setup", async (t) => {
+  const root = await stagedBook(t);
+  await saveJson(path.join(root, "library/book.json"), { units: [{ slug: "ch-03" }] });
+  await assert.rejects(
+    run(root, "publish", "Vol. 2", "--slug", "book", "--remote"),
+    /omit units: ch-03, vol-01.*--remove-units ch-03,vol-01/,
+  );
+});
+
+void test("remote append preserves the synced stage and replayable D1 seed on catalog failure", async (t) => {
+  const root = await stagedBook(t);
+  const stage = path.join(root, ".work/publish/c/book");
+  const [pack] = (await readJson(path.join(stage, "manifest.json"))).packs;
+  await saveJson(path.join(root, "assets-manifest/c%2Fbook.json"), {
+    files: { ["/c/book/" + pack.file]: { size: pack.bytes } },
+  });
+  await fs.mkdir(path.join(root, "node_modules"));
+  await fs.symlink(
+    path.resolve(path.dirname(cli), ".."),
+    path.join(root, "node_modules/mangaroom"),
+    "dir",
+  );
+  const config = path.join(root, "cloudflare.config.ts");
+  const id = "11111111-1111-4111-8111-111111111111";
+  await fs.writeFile(
+    config,
+    (await fs.readFile(config, "utf8"))
+      .replace("00000000-0000-4000-8000-000000000000", id)
+      .replace("replace-with-access-audience", "audience"),
+  );
+  const cfbox = path.join(root, "cfbox");
+  await fs.writeFile(
+    cfbox,
+    `#!/usr/bin/env node
+    import { writeFileSync } from "node:fs";
+    writeFileSync("synced", process.argv.slice(2).join(" "));
+  `,
+    { mode: 0o755 },
+  );
+  await fs.writeFile(path.join(root, "stub.mjs"), 'if (process.argv[2] === "d1") process.exit(1);');
+  const { stderr } = await promisify(execFile)(
+    process.execPath,
+    [cli, "publish", "Vol. 2", "--slug", "book", "--append", "--remote"],
+    {
+      cwd: root,
+      env: { PATH: process.env.PATH, CFBOX_BIN: cfbox, NODE_OPTIONS: "--import=./stub.mjs" },
+    },
+  ).catch((error) => error);
+  assert.match(stderr, /Remote assets synced, but D1 catalog update failed/);
+  assert.match(stderr, /seed-book\.sql/);
+  const [, dir] = /Stage: (\.work\/publish-\w+\/book)/.exec(stderr);
+  assert.match(await fs.readFile(path.join(root, "synced"), "utf8"), /sync .*--overlay/);
+  const manifest = await readJson(path.join(root, dir, "manifest.json"));
+  assert.equal(manifest.units.length, 2);
+  await fs.access(path.join(root, dir, manifest.packs[1].file));
+  assert.deepEqual(await readJson(path.join(stage, "manifest.json")), manifest);
+  assert.equal((await readJson(path.join(root, "library/book.json"))).units.length, 2);
+  const batch = path.join(path.dirname(dir), "batch-1.json");
+  assert.ok(stderr.includes(`npx cf d1 query ${id} --batch @${batch}`));
+  const sql = (await readJson(path.join(root, batch))).map((row) => row.sql).join("\n") + "\n";
+  assert.equal(sql, await fs.readFile(path.join(root, ".work/seed-book.sql"), "utf8"));
+});
 
 void test("refuse stale staged packs before a remote overlay", async (t) => {
   const root = await instance(t);
@@ -135,20 +247,27 @@ void test("migration is repeatable, preserves rows and consolidates its history"
   const apply = () => migrate({}, (sql) => db.exec(sql));
   await apply();
   db.exec(`INSERT INTO series (slug, title, updated_at) VALUES ('book','Book','now');
+    INSERT INTO user_favorites VALUES ('reader', 'book', 'then');
     INSERT INTO _mangaroom_migrations(name) VALUES ('0002_series_units.sql'), ('0003_series_metadata.sql');`);
   await apply();
   assert.equal(db.prepare("SELECT title FROM series").get().title, "Book");
+  assert.equal(db.prepare("SELECT created_at FROM user_favorites").get().created_at, "then");
   assert.deepEqual(
     db
-      .prepare("SELECT name FROM _mangaroom_migrations")
+      .prepare("SELECT name FROM _mangaroom_migrations ORDER BY name")
       .all()
       .map((r) => r.name),
-    ["0001_init.sql"],
+    ["0001_init.sql", "0003_favorites.sql", "0004_progress_resets.sql"],
   );
 });
 
 void test("instance precedence and init keep existing files unless forced", async (t) => {
   const root = await instance(t);
+  const pkg = await readJson(new URL("../package.json", import.meta.url));
+  assert.equal(
+    (await readJson(path.join(root, "package.json"))).dependencies.mangaroom,
+    "^" + pkg.version,
+  );
   const child = path.join(root, "nested");
   await run(root, "init", "--instance", child);
   const file = path.join(child, "instance.json");

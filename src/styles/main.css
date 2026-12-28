@@ -221,6 +221,30 @@ h2 {
   background: var(--bg-subtle);
 }
 
+.filters {
+  display: flex;
+  align-self: flex-start;
+  background: var(--bg-subtle);
+  padding: 3px;
+  border-radius: 999px;
+}
+.filters button {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+  padding: 0.45rem clamp(0.65rem, 2vw, 1.25rem);
+}
+.filters button:hover {
+  color: var(--text);
+}
+.filters [aria-pressed="true"] {
+  background: var(--bg-selected);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: var(--switch-shadow);
+}
+
 .series-grid,
 .volume-grid {
   display: grid;
@@ -294,8 +318,7 @@ progress.mr-progress.cover-progress {
 .tabular,
 .series-card-author,
 .chapter-title,
-.volume-title,
-.drawer-unit-title.tabular {
+.volume-title {
   font-variant-numeric: tabular-nums;
 }
 
@@ -635,7 +658,8 @@ progress.mr-progress::-moz-progress-bar {
   font-size: 0.85rem;
   font-weight: 500;
   box-shadow: var(--float-shadow);
-  display: flex;
+  display: none;
+  pointer-events: none;
   align-items: center;
   gap: 0.55rem;
   opacity: 0;
@@ -650,12 +674,15 @@ progress.mr-progress::-moz-progress-bar {
 
 .mr-unit-toast[popover].is-open {
   display: flex;
+  pointer-events: auto;
   z-index: 20;
   opacity: 1;
   transform: translate(-50%, 0);
 }
 
 .mr-unit-toast[popover]:popover-open {
+  display: flex;
+  pointer-events: auto;
   opacity: 1;
   transform: translate(-50%, 0);
 

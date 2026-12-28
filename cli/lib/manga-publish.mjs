@@ -1,20 +1,42 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { scanSeriesSource } from "./archive-reader.mjs";
-import { buildSeriesSql, DEFAULT_MAX_PACK_BYTES, ingestSeries } from "./ingest-lib.mjs";
+import {
+  buildSeriesSql,
+  checkPublishPaths,
+  DEFAULT_MAX_PACK_BYTES,
+  ingestSeries,
+} from "./ingest-lib.mjs";
 import {
   assetsConfig,
   cfbox,
   checkSlug,
   libraryFile,
   localSeed,
-  query,
   readJson,
   saveJson,
+  stageDir,
   workerConfig,
 } from "./instance.mjs";
 import { lookup } from "./bangumi.mjs";
-import { checkLivePacks, libraryEntry } from "./library.mjs";
+import { checkLivePacks, libraryEntry, updateCatalog } from "./library.mjs";
+
+async function checkFreshUnits(slug, current, basePath, units) {
+  const proposed = new Set(units.map((u) => u.slug));
+  const previous = new Set(current.units?.map((u) => u.slug));
+  const standard = path.resolve(stageDir(slug), "manifest.json");
+  for (const file of new Set([basePath, standard])) {
+    const manifest = await readJson(file, null);
+    if (!manifest) continue;
+    if (manifest.seriesSlug !== slug) throw new Error("Mismatched staged manifest: " + file);
+    for (const unit of manifest.units) previous.add(unit.slug);
+  }
+  const omitted = [...previous].filter((name) => !proposed.has(name));
+  if (omitted.length)
+    throw new Error(
+      `Fresh publish would omit units: ${omitted.join(", ")}. Restore them or explicitly use --remove-units ${omitted.join(",")} against the current stage (deletes their progress). If removing all existing units, --append new units in the same command.`,
+    );
+}
 
 export async function publish(input, flags) {
   const removeUnits = flags["remove-units"]?.split(",").map((s) => s.trim()) ?? [];
@@ -39,12 +61,20 @@ export async function publish(input, flags) {
   const file = libraryFile(slug);
   const current = await readJson(file, {});
   const outRoot = path.resolve(flags.out ?? ".work/publish/c");
-  const basePath = flags["base-manifest"] ?? path.join(outRoot, slug, "manifest.json");
+  const cache = path.join(outRoot, slug);
+  await checkPublishPaths(input, cache);
+  const seed = flags.seed ?? ".work/seed-" + slug + ".sql";
+  if (flags.seed) {
+    await checkPublishPaths(input, seed);
+    await checkPublishPaths(cache, seed);
+  }
+  const basePath = flags["base-manifest"] ?? path.join(cache, "manifest.json");
   const prune = Boolean(replaceUnit || removeUnits.length);
   const incremental = flags.append || prune || flags["base-manifest"];
   const base = incremental ? await readJson(basePath) : null;
   if (incremental && (base?.version !== 1 || base.seriesSlug !== slug))
     throw new Error("Expected matching v1 base manifest");
+  if (flags.remote && !incremental) await checkFreshUnits(slug, current, basePath, scan.units);
   const preset = flags.preset ?? current.preset ?? "digital";
   const maxPackBytes = Math.round(Number(flags["pack-mb"] ?? 24) * 1048576);
   if (
@@ -62,6 +92,7 @@ export async function publish(input, flags) {
           dryRun: flags["dry-run"],
         })
       : {};
+  const target = replaceUnit && base.units.find((u) => u.slug === replaceUnit);
   const options = {
     input,
     seriesSlug: slug,
@@ -85,21 +116,15 @@ export async function publish(input, flags) {
     defaultDirection: flags["default-direction"] ?? current.defaultDirection,
     defaultLayout: flags["default-layout"] ?? current.defaultLayout,
     bangumiId: meta.bangumiId ?? current.bangumiId,
-    unitKind:
-      flags["unit-kind"] ??
-      (replaceUnit
-        ? (base.units.find((u) => u.slug === replaceUnit)?.kind ?? base.unitKind)
-        : scan.unitKind),
+    unitKind: flags["unit-kind"] ?? (target ? (target.kind ?? base.unitKind) : scan.unitKind),
     passthrough: flags.passthrough ?? current.passthrough ?? false,
     splitDoublePages: flags["split-double-pages"],
     maxLongEdge: flags["max-edge"] ? Number(flags["max-edge"]) : undefined,
     concurrency: flags.concurrency ? Number(flags.concurrency) : undefined,
   };
-  for (const name of removeUnits) {
-    if (!base.units.some((unit) => unit.slug === name))
-      throw new Error("Unknown removal unit: " + name);
-  }
+  if (options.unitKind === scan.unitKind) options.sourceScan = scan;
   if (flags["dry-run"]) {
+    const { addedUnits } = await ingestSeries({ ...options, outRoot, dryRun: true });
     console.log(
       slug,
       options.title ?? scan.title,
@@ -108,9 +133,7 @@ export async function publish(input, flags) {
       options.unitKind,
     );
     for (const name of removeUnits) console.log("Remove", name);
-    for (const unit of scan.units)
-      if (!replaceUnit || unit.slug === replaceUnit)
-        console.log(unit.slug, unit.title, unit.pageCount, "pages");
+    for (const unit of addedUnits) console.log(unit.slug, unit.title, unit.pageCount, "pages");
     return;
   }
   const worker = flags.remote ? await workerConfig() : null;
@@ -120,18 +143,13 @@ export async function publish(input, flags) {
   }
   await fs.mkdir(".work", { recursive: true });
   const temporary = flags.remote ? await fs.mkdtemp(".work/publish-") : null;
+  let preserve = false;
   try {
-    const { seriesDir, manifest, addedUnits, writtenFiles } = await ingestSeries({
+    const { seriesDir, manifest, writtenFiles } = await ingestSeries({
       ...options,
-      sourceScan: options.unitKind === scan.unitKind ? scan : undefined,
       outRoot: temporary ?? outRoot,
     });
-    if (!addedUnits.length && !removeUnits.length) {
-      console.log("No new units for", slug);
-      return;
-    }
     const lines = buildSeriesSql(manifest, { removeUnits });
-    const seed = flags.seed ?? ".work/seed-" + slug + ".sql";
     await fs.mkdir(path.dirname(seed), { recursive: true });
     await fs.writeFile(seed, lines.join("\n") + "\n");
     if (flags.remote) {
@@ -151,9 +169,7 @@ export async function publish(input, flags) {
         }
       } else if (incremental) args.push("--overlay");
       await cfbox(...args);
-      for (let i = 0; i < lines.length; i += 50)
-        await query(lines.slice(i, i + 50).join("\n"), worker);
-      const cache = path.join(outRoot, slug);
+      preserve = true;
       if (!incremental || prune) await fs.rm(cache, { recursive: true, force: true });
       await fs.cp(seriesDir, cache, { recursive: true });
     } else if (flags.local || flags.publish) await localSeed(seed);
@@ -164,6 +180,10 @@ export async function publish(input, flags) {
         coverUnit: removeUnits.includes(current.coverUnit) ? undefined : current.coverUnit,
       }),
     );
+    if (worker) {
+      await updateCatalog(worker, lines, { temporary, seriesDir, seed });
+      preserve = false;
+    }
     console.log(
       flags.remote ? "Published" : "Staged",
       slug,
@@ -175,6 +195,6 @@ export async function publish(input, flags) {
       "packs",
     );
   } finally {
-    if (temporary) await fs.rm(temporary, { recursive: true, force: true });
+    if (temporary && !preserve) await fs.rm(temporary, { recursive: true, force: true });
   }
 }

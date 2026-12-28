@@ -2,6 +2,7 @@
 import { useI18n } from "../lib/i18n.ts";
 import { ref } from "vue";
 import type {
+  CropMode,
   FitMode,
   ReaderTheme,
   ReadingDirection,
@@ -23,7 +24,7 @@ const props = defineProps<{
   canUseDoublePage: boolean;
   webtoonMode: boolean;
   fitMode: FitMode;
-  cropMargins: boolean;
+  cropMode: CropMode;
   splitSpreads: boolean;
   spreadOffset: boolean;
   readingDirection: ReadingDirection;
@@ -41,7 +42,8 @@ const emit = defineEmits<{
   (e: "update:readingMode", value: ReadingMode): void;
   (e: "update:webtoonMode", value: boolean): void;
   (e: "update:fitMode", value: FitMode): void;
-  (e: "update:cropMargins", value: boolean): void;
+  (e: "update:cropMode", value: CropMode): void;
+  (e: "showZones"): void;
   (e: "update:splitSpreads", value: boolean): void;
   (e: "update:spreadOffset", value: boolean): void;
   (e: "update:readingDirection", value: ReadingDirection): void;
@@ -57,7 +59,10 @@ const emit = defineEmits<{
 const layouts = { auto: "auto", single: "single", double: "double", vertical: "vertical" } as const;
 const fits = { contain: "screen", width: "width", height: "height" } as const;
 const directions = { rtl: "rtl", ltr: "ltr" } as const;
+const cropModes = { off: "off", auto: "standard", aggressive: "tight", manual: "manual" } as const;
 const presets = {
+  "right-hand": "rightHand",
+  "left-hand": "leftHand",
   "right-left": "side",
   "l-shape": "lShape",
   kindle: "kindle",
@@ -154,6 +159,23 @@ defineExpose({ open, close });
             </p>
           </div>
 
+          <label v-if="resolvedMode === 'double'" class="switch-row">
+            <span class="switch-text">
+              <span class="switch-label">{{ t("offset") }}</span>
+              <span class="switch-hint">{{ t("offsetHint") }}</span>
+            </span>
+            <input
+              type="checkbox"
+              switch
+              class="mr-switch"
+              :class="{ 'is-switch-fallback': !supportsNativeSwitch }"
+              :role="supportsNativeSwitch ? undefined : 'switch'"
+              :checked="spreadOffset"
+              data-testid="toggle-offset"
+              @change="emit('update:spreadOffset', ($event.target as HTMLInputElement).checked)"
+            />
+          </label>
+
           <div v-if="readingMode !== 'vertical'" class="setting-group">
             <span class="setting-group-label">{{ t("fit") }}</span>
             <div class="segmented cols-3" role="group" :aria-label="t('fit')">
@@ -169,6 +191,24 @@ defineExpose({ open, close });
                 {{ t(label) }}
               </button>
             </div>
+          </div>
+
+          <div class="setting-group">
+            <span class="setting-group-label">{{ t("trim") }}</span>
+            <div class="segmented cols-4" role="group" :aria-label="t('trim')">
+              <button
+                v-for="(label, value) in cropModes"
+                :key="value"
+                type="button"
+                class="seg-btn"
+                :aria-pressed="cropMode === value"
+                :data-testid="'crop-' + value"
+                @click="emit('update:cropMode', value)"
+              >
+                {{ t(label) }}
+              </button>
+            </div>
+            <p class="setting-note">{{ t("trimHint") }}</p>
           </div>
 
           <div class="switch-list">
@@ -189,23 +229,6 @@ defineExpose({ open, close });
               />
             </label>
 
-            <label class="switch-row">
-              <span class="switch-text">
-                <span class="switch-label">{{ t("trim") }}</span>
-                <span class="switch-hint">{{ t("trimHint") }}</span>
-              </span>
-              <input
-                type="checkbox"
-                switch
-                class="mr-switch"
-                :class="{ 'is-switch-fallback': !supportsNativeSwitch }"
-                :role="supportsNativeSwitch ? undefined : 'switch'"
-                :checked="cropMargins"
-                data-testid="toggle-crop"
-                @change="emit('update:cropMargins', ($event.target as HTMLInputElement).checked)"
-              />
-            </label>
-
             <label v-if="readingMode !== 'vertical'" class="switch-row">
               <span class="switch-text">
                 <span class="switch-label">{{ t("split") }}</span>
@@ -220,23 +243,6 @@ defineExpose({ open, close });
                 :checked="splitSpreads"
                 data-testid="toggle-split-spreads"
                 @change="emit('update:splitSpreads', ($event.target as HTMLInputElement).checked)"
-              />
-            </label>
-
-            <label v-if="resolvedMode === 'double'" class="switch-row">
-              <span class="switch-text">
-                <span class="switch-label">{{ t("offset") }}</span>
-                <span class="switch-hint">{{ t("offsetHint") }}</span>
-              </span>
-              <input
-                type="checkbox"
-                switch
-                class="mr-switch"
-                :class="{ 'is-switch-fallback': !supportsNativeSwitch }"
-                :role="supportsNativeSwitch ? undefined : 'switch'"
-                :checked="spreadOffset"
-                data-testid="toggle-offset"
-                @change="emit('update:spreadOffset', ($event.target as HTMLInputElement).checked)"
               />
             </label>
           </div>
@@ -264,8 +270,18 @@ defineExpose({ open, close });
           </div>
 
           <div class="setting-group">
-            <span class="setting-group-label">{{ t("zones") }}</span>
-            <div class="segmented cols-4" role="group" :aria-label="t('zones')">
+            <div class="zone-heading">
+              <span class="setting-group-label">{{ t("zones") }}</span>
+              <button
+                type="button"
+                class="sheet-close-btn"
+                data-testid="show-zones"
+                @click="emit('showZones')"
+              >
+                {{ t("showZones") }}
+              </button>
+            </div>
+            <div class="segmented cols-3" role="group" :aria-label="t('zones')">
               <button
                 v-for="(label, value) in presets"
                 :key="value"
@@ -479,6 +495,11 @@ defineExpose({ open, close });
   gap: 0.4rem;
 }
 
+.zone-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
 .setting-group-label {
   font-size: 0.82rem;
   font-weight: 500;

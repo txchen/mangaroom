@@ -38,7 +38,11 @@ function extractCookieToken(cookieHeader: string | null): string | null {
     const key = part.slice(0, idx).trim();
     if (key === "CF_Authorization") {
       const value = part.slice(idx + 1).trim();
-      return value ? decodeURIComponent(value) : null;
+      try {
+        return value ? decodeURIComponent(value) : null;
+      } catch {
+        return null;
+      }
     }
   }
   return null;
