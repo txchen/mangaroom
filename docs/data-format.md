@@ -267,7 +267,7 @@ Both series responses include `isFavorite`. `PUT /api/series/<slug>/favorite` ac
 | Owner | State and restore behavior |
 | --- | --- |
 | D1, per reader and unit | Resume `pageIndex` and `spreadOffset`; `version`, `totalPages` and `updatedAt` coordinate updates. Unit removal deletes its progress, not a sibling's. |
-| Device `localStorage` | Layout, webtoon mode, direction, fit, app and reader themes, tap zones, crop, split spreads, corner indicator, transition card, wake lock and language. Device overrides win over series defaults. Progress carries `readingMode` and `cropMargins` snapshots, but the reader never imports them as device preferences. |
+| Device `localStorage` | Layout, webtoon mode, direction, fit, app and reader themes, tap zones, controller bindings, crop, split spreads, corner indicator, transition card, wake lock and language. Device overrides win over series defaults. Progress carries `readingMode` and `cropMargins` snapshots, but the reader never imports them as device preferences. |
 | Device IndexedDB | Catalog snapshots, local progress and pending writes are keyed by reader email. Reconnection verifies the reader before retrying their writes. Downloads and device preferences are shared. |
 | Device OPFS or Cache API | Pack bytes, downloaded covers and manifest copies. These are not a backup. |
 

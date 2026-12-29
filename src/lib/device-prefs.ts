@@ -9,6 +9,31 @@ import type {
 } from "../../shared/types.ts";
 
 import { clampInsets, type CropSettings } from "./crop.ts";
+import {
+  defaultBindings,
+  sanitizeBindings,
+  type ControllerBindings,
+} from "./controller-bindings.ts";
+
+const controllerKey = "mangaroom:controller-bindings:v1";
+
+export function loadControllerBindings(): ControllerBindings {
+  try {
+    const raw = getStorage()?.getItem(controllerKey);
+    if (raw) return sanitizeBindings(JSON.parse(raw));
+  } catch {
+    // Invalid or inaccessible storage.
+  }
+  return defaultBindings();
+}
+
+export function saveControllerBindings(bindings: ControllerBindings) {
+  try {
+    getStorage()?.setItem(controllerKey, JSON.stringify(bindings));
+  } catch {
+    // Keep session bindings when storage is unavailable.
+  }
+}
 
 const seriesCropKey = (series: string) => "mangaroom:series-crop:v1:" + series;
 

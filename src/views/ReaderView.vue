@@ -19,6 +19,15 @@ import type {
   SeriesUnitEntry,
 } from "../../shared/types.ts";
 import type { Insets } from "../lib/crop.ts";
+import ControllerBindingsDialog from "../components/ControllerBindingsDialog.vue";
+import {
+  actionFor,
+  defaultBindings,
+  keyboardToken,
+  repeats,
+  type ControllerAction,
+} from "../lib/controller-bindings.ts";
+import { startGamepads } from "../lib/gamepad.ts";
 import ManualCropDialog from "../components/ManualCropDialog.vue";
 import { pagerWindow, turnDuration, type Turn } from "../lib/pager.ts";
 import VerticalReader from "../components/VerticalReader.vue";
@@ -28,6 +37,8 @@ import UnitPickerDialog from "../components/UnitPickerDialog.vue";
 import PageFrame from "../components/PageFrame.vue";
 import {
   defaultTapZonePreset,
+  loadControllerBindings,
+  saveControllerBindings,
   loadDevicePrefs,
   saveDevicePrefs,
   loadSeriesCrop,
@@ -79,6 +90,15 @@ const {
   nextUnit,
   scheduleProgressSave,
 } = session;
+
+const bindings = ref(loadControllerBindings());
+const customizedBindings = computed(
+  () => JSON.stringify(bindings.value) !== JSON.stringify(defaultBindings()),
+);
+watch(bindings, saveControllerBindings, { deep: true });
+const controllerDialogOpen = ref(false);
+const devices = ref<string[]>([]);
+let gamepads: ReturnType<typeof startGamepads> | undefined;
 
 const prefs = reactive(loadDevicePrefs());
 const { fitMode, splitSpreads, showCornerPage, readerTheme, showTransitionCard, keepScreenOn } =
@@ -505,7 +525,7 @@ function turn(direction: Turn | null, drag?: number) {
   if (loading.value || landing.value || !currentUnit.value) return;
   dismissOverlays();
   if (isVertical.value) {
-    vertical.value?.scrollScreen(direction === "next" ? 1 : -1);
+    vertical.value?.scrollByViewport(direction === "next" ? 1 : -1);
     return;
   }
   const target = direction
@@ -654,6 +674,50 @@ async function initializeUnit() {
   if (loadError.value) landing.value = null;
 }
 
+function editableFocus() {
+  const focused = document.activeElement;
+  return (
+    focused instanceof HTMLElement &&
+    (focused.matches("input, textarea, select") || focused.isContentEditable)
+  );
+}
+
+function controlsBlocked() {
+  return (
+    !visible.value ||
+    dialogOpen.value ||
+    controllerDialogOpen.value ||
+    editingCrop.value ||
+    guideVisible.value ||
+    loading.value ||
+    editableFocus()
+  );
+}
+
+function dispatchController(action: ControllerAction) {
+  finishTurn?.();
+  if (landing.value) return;
+  switch (action) {
+    case "nextPage":
+    case "prevPage":
+      turn(action === "nextPage" ? "next" : "prev");
+      break;
+    case "nextUnit":
+    case "prevUnit": {
+      const unit = action === "nextUnit" ? nextUnit.value : prevUnit.value;
+      if (unit) switchUnit(unit.slug);
+      break;
+    }
+    case "toggleSpreadOffset":
+      setSpreadOffset(!spreadOffset.value);
+      showUnitToast(t(spreadOffset.value ? "offsetOn" : "offsetOff"));
+      break;
+    case "toggleHud":
+      toggleHud();
+      break;
+  }
+}
+
 function handleKeyDown(e: KeyboardEvent) {
   if (guideVisible.value) {
     e.preventDefault();
@@ -661,19 +725,24 @@ function handleKeyDown(e: KeyboardEvent) {
     dismissGuide();
     return;
   }
-  if (dialogOpen.value || editingCrop.value || loading.value || e.altKey || e.ctrlKey || e.metaKey)
-    return;
-
-  const target = e.target as HTMLElement | null;
-  if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) {
-    if (e.key === "Escape") {
-      target.blur();
+  if (e.altKey || e.ctrlKey || e.metaKey || e.isComposing) return;
+  if (controlsBlocked()) {
+    if (e.key === "Escape" && jumpOpen.value) {
+      jumpInputEl.value?.blur();
       jumpOpen.value = false;
     }
     return;
   }
 
-  if (e.key === " " && target?.closest("button, a")) return;
+  const token = keyboardToken(e);
+  const action = token && actionFor(bindings.value, token);
+  if (action) {
+    e.preventDefault();
+    if (!e.repeat || repeats(action)) dispatchController(action);
+    return;
+  }
+
+  if (e.key === " " && e.target instanceof HTMLElement && e.target.closest("button, a")) return;
   finishTurn?.();
   if (landing.value) return;
   switch (e.key) {
@@ -682,11 +751,14 @@ function handleKeyDown(e: KeyboardEvent) {
       e.preventDefault();
       turn((e.key === "ArrowLeft") === (readingDirection.value === "rtl") ? "next" : "prev");
       break;
-    case "PageDown":
     case " ":
-    case "PageUp":
       e.preventDefault();
-      turn(e.key === "PageUp" ? "prev" : "next");
+      turn(e.shiftKey ? "prev" : "next");
+      break;
+    case "[":
+    case "]":
+      e.preventDefault();
+      if (!e.repeat) dispatchController(e.key === "]" ? "nextUnit" : "prevUnit");
       break;
     case "Home":
       e.preventDefault();
@@ -704,7 +776,7 @@ function handleKeyDown(e: KeyboardEvent) {
     case "o":
     case "O":
       e.preventDefault();
-      setSpreadOffset(!spreadOffset.value);
+      if (!e.repeat) dispatchController("toggleSpreadOffset");
       break;
     case "c":
     case "C":
@@ -717,6 +789,7 @@ function handleKeyDown(e: KeyboardEvent) {
       void toggleFullscreen();
       break;
     case "Escape":
+      if (e.repeat) return;
       if (jumpOpen.value) {
         jumpOpen.value = false;
       } else if (card.value) {
@@ -752,6 +825,13 @@ onMounted(() => {
   window.addEventListener("pagehide", finishAndFlush);
   void initializeUnit();
   window.addEventListener("keydown", handleKeyDown);
+  gamepads = startGamepads({
+    devices: (names) => {
+      devices.value = names;
+    },
+    resolve: (token) => (controlsBlocked() ? undefined : actionFor(bindings.value, token)),
+    dispatch: dispatchController,
+  });
   document.addEventListener("fullscreenchange", handleFullscreenChange);
 
   if (stageEl.value) {
@@ -798,6 +878,7 @@ onUnmounted(() => {
   if (toastTimer !== null) {
     window.clearTimeout(toastTimer);
   }
+  gamepads?.stop();
   window.removeEventListener("keydown", handleKeyDown);
   document.removeEventListener("fullscreenchange", handleFullscreenChange);
   resizeObserver?.disconnect();
@@ -1242,6 +1323,8 @@ onUnmounted(() => {
 
     <ReaderSettingsDialog
       ref="settings"
+      :customized-bindings="customizedBindings"
+      @configure-controller="controllerDialogOpen = true"
       v-model:reading-mode="readingMode"
       v-model:webtoon-mode="webtoonMode"
       v-model:fit-mode="fitMode"
@@ -1265,6 +1348,13 @@ onUnmounted(() => {
       :is-fullscreen="isFullscreen"
       @toggle-fullscreen="toggleFullscreen"
       @close="dialogOpen = false"
+    />
+    <ControllerBindingsDialog
+      v-if="controllerDialogOpen"
+      v-model="bindings"
+      :devices="devices"
+      @capture="gamepads?.capture($event)"
+      @close="controllerDialogOpen = false"
     />
     <UnitPickerDialog
       v-if="manifest"

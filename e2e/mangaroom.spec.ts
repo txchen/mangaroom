@@ -1348,6 +1348,83 @@ test.describe("MangaRoom E2E", () => {
     await expect(orphan).toHaveCount(0);
   });
 
+  test("reader page turners persist, capture gamepad overrides and scroll vertically", async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      const pad = {
+        id: "Mini (Vendor: 1234 Product: 5678)",
+        index: 0,
+        connected: true,
+        axes: [],
+        buttons: Array.from({ length: 6 }, () => ({ pressed: false, value: 0 })),
+      };
+      Object.defineProperty(navigator, "getGamepads", { value: () => [pad] });
+    });
+    const press = (index: number) =>
+      page.evaluate(async (index) => {
+        const button = navigator.getGamepads()[0]!.buttons[index];
+        Object.assign(button, { pressed: true });
+        await new Promise(requestAnimationFrame);
+        Object.assign(button, { pressed: false });
+        await new Promise(requestAnimationFrame);
+      }, index);
+    await setProgress(page, "akane-signal/ch-01", 0, 8);
+    await openMobileReader(page, "akane-signal/ch-01");
+    const canvas = page.getByTestId("spread-canvas");
+    const dialog = page.getByRole("dialog", { name: "Controller / Page Turner" });
+    const configure = page.getByRole("button", { name: "Configure" });
+    const bind = (name: string) =>
+      dialog.getByRole("region", { name }).getByRole("button", { name: "Bind" }).click();
+    const done = async () => {
+      await dialog.getByRole("button", { name: "Done" }).click();
+      await page.getByTestId("close-settings").click();
+      await expect(page.getByTestId("settings-sheet")).toBeHidden();
+    };
+    await openSettings(page);
+    await configure.click();
+    await expect(dialog.getByText("Mini", { exact: true })).toBeVisible();
+    await bind("Next page");
+    await page.keyboard.press("k");
+    await bind("Previous page");
+    await page.keyboard.press("j");
+    await done();
+    await page.keyboard.press("k");
+    await expect(canvas).toHaveAttribute("data-slot-pages", "1");
+    await page.keyboard.press("j");
+    await expect(canvas).toHaveAttribute("data-slot-pages", "0");
+    await page.reload();
+    await expect(canvas).toHaveAttribute("data-slot-pages", "0");
+    await page.keyboard.press("k");
+    await expect(canvas).toHaveAttribute("data-slot-pages", "1");
+    await press(0);
+    await expect(canvas).toHaveAttribute("data-slot-pages", "2");
+    await openSettings(page);
+    await configure.click();
+    await bind("Previous page");
+    await press(0);
+    await expect(dialog.getByRole("region", { name: "Previous page" })).toContainText("A (Btn 0)");
+    await bind("Previous page");
+    await page.keyboard.press("ArrowLeft");
+    await done();
+    await press(0);
+    await expect(canvas).toHaveAttribute("data-slot-pages", "1");
+    await page.keyboard.press("ArrowLeft");
+    await expect(canvas).toHaveAttribute("data-slot-pages", "0");
+    await openSettings(page);
+    await press(5);
+    await page.keyboard.press("k");
+    await expect(canvas).toHaveAttribute("data-slot-pages", "0");
+    await page.getByTestId("layout-vertical").click();
+    await page.getByTestId("close-settings").click();
+    await expect(page.getByTestId("settings-sheet")).toBeHidden();
+    const stage = page.getByTestId("vertical-stage");
+    await press(5);
+    await expect
+      .poll(() => stage.evaluate((el) => el.scrollTop / el.clientHeight))
+      .toBeCloseTo(0.85, 1);
+  });
+
   test("language updates shelf, detail and settings in place and survives reload", async ({
     page,
   }) => {

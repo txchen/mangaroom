@@ -19,6 +19,7 @@ import {
 const { t, locale, toggleLocale } = useI18n();
 
 const props = defineProps<{
+  customizedBindings: boolean;
   readingMode: ReadingMode;
   resolvedMode: ResolvedReadingMode;
   canUseDoublePage: boolean;
@@ -44,6 +45,7 @@ const emit = defineEmits<{
   (e: "update:fitMode", value: FitMode): void;
   (e: "update:cropMode", value: CropMode): void;
   (e: "showZones"): void;
+  (e: "configureController"): void;
   (e: "update:splitSpreads", value: boolean): void;
   (e: "update:spreadOffset", value: boolean): void;
   (e: "update:readingDirection", value: ReadingDirection): void;
@@ -294,6 +296,18 @@ defineExpose({ open, close });
                 {{ t(label) }}
               </button>
             </div>
+          </div>
+
+          <div class="zone-heading">
+            <span class="switch-text">
+              <span class="switch-label">{{ t("controllers") }}</span>
+              <span class="switch-hint">{{
+                t(customizedBindings ? "customized" : "defaultBindings")
+              }}</span>
+            </span>
+            <button type="button" class="sheet-close-btn" @click="emit('configureController')">
+              {{ t("configure") }}
+            </button>
           </div>
 
           <div v-if="readingMode !== 'vertical'" class="switch-list">

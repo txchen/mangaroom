@@ -126,9 +126,13 @@ function handleClick(e: MouseEvent) {
   else emit("turn", action);
 }
 
-function scrollScreen(step: number) {
+function scrollByViewport(direction: 1 | -1) {
   const container = containerEl.value;
-  if (container) container.scrollBy({ top: step * container.clientHeight * 0.85 });
+  if (container)
+    container.scrollBy({
+      top: direction * container.clientHeight * 0.85,
+      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+    });
 }
 
 function scrollToPage(index: number) {
@@ -141,7 +145,7 @@ function scrollToPage(index: number) {
   updateWindow();
 }
 
-defineExpose({ scrollToPage, scrollScreen });
+defineExpose({ scrollToPage, scrollByViewport });
 
 let anchor: ReturnType<typeof pageAnchor> | undefined;
 

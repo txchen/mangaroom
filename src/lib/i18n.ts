@@ -1,4 +1,5 @@
 import { ref } from "vue";
+import { formatBindingLabel, type BindingToken } from "./controller-bindings.ts";
 import type { SeriesSummary, UnitKind } from "../../shared/types.ts";
 import { en, type MessageKey } from "../locales/en.ts";
 import { zhCN } from "../locales/zh-CN.ts";
@@ -96,6 +97,7 @@ export function useI18n() {
     setLocale,
     toggleLocale,
     t,
+    formatBindingLabel: (token: BindingToken) => formatBindingLabel(token, messages[locale.value]),
     formatUnitCount,
     formatSeriesCount,
     formatPageProgress,
